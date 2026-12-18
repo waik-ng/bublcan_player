@@ -21,14 +21,22 @@ its proportions, redrawn scaled with antialiased text.
 
 ## Screenshots
 
-![Main menu](screenshots/menu.png)
-![Song select](screenshots/select.png)
-![Song detail](screenshots/detail.png)
-![Gameplay](screenshots/gameplay.png)
-![O2Jam V3](screenshots/o2jam_v3.png)
-![MyCanMusic 6033](screenshots/vos_6033.png)
-![Learning mode](screenshots/learning.png)
-![Settings](screenshots/settings.png)
+<p>
+  <img src="screenshots/menu.png" width="49%" alt="Main menu">
+  <img src="screenshots/select.png" width="49%" alt="Song select">
+</p>
+<p>
+  <img src="screenshots/gameplay.png" width="49%" alt="Gameplay">
+  <img src="screenshots/learning.png" width="49%" alt="Learning mode">
+</p>
+<p>
+  <img src="screenshots/o2jam_v3.png" width="49%" alt="O2Jam V3">
+  <img src="screenshots/vos_6033.png" width="49%" alt="MyCanMusic 6033">
+</p>
+<p>
+  <img src="screenshots/detail.png" width="49%" alt="Song detail">
+  <img src="screenshots/settings.png" width="49%" alt="Settings">
+</p>
 
 ## Supported libraries
 
