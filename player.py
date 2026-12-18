@@ -49,7 +49,7 @@ LANE_KEYS = [pygame.K_w, pygame.K_e, pygame.K_r, pygame.K_SPACE,
              pygame.K_u, pygame.K_i, pygame.K_o]
 LANE_LABELS = ["W", "E", "R", "SPC", "U", "I", "O"]
 # O2Jam-style beam colors, three only: blue, white, gold (center)
-BUILD = "2026-12-17 18:50"
+BUILD = "2026-12-17 21:32"
 BEAM_COLORS = [(240, 244, 255), (70, 150, 255), (240, 244, 255),
                (255, 205, 70), (240, 244, 255), (70, 150, 255),
                (240, 244, 255)]
@@ -1705,6 +1705,11 @@ class ScaledSurf:
                 scaled = pygame.transform.smoothscale(
                     img, (max(1, round(img.get_width() * self.k)),
                           max(1, round(img.get_height() * self.k))))
+                if img.get_flags() & pygame.SRCALPHA:
+                    # macOS display format has alpha; smoothscale
+                    # output can lose per-pixel alpha and blit as
+                    # black squares (bubble effects, 2026-12-17)
+                    scaled = scaled.convert_alpha()
                 if len(_scaled_blit_cache) > 512:
                     _scaled_blit_cache.clear()
                 _scaled_blit_cache[key] = (img, scaled)
@@ -1828,9 +1833,19 @@ class Renderer:
     def _convert(img, alpha=False):
         """Convert a frombuffer surface to display format:
         blitting raw RGB/RGBA byte-order surfaces takes SDL's
-        slow per-pixel path (~40x slower measured)."""
+        slow per-pixel path (~40x slower measured).
+
+        Opaque images must end up alpha=255 everywhere: on macOS
+        the display format has an alpha channel and convert()
+        of an RGB surface leaves alpha=0, so the (procedural)
+        background blitted as fully transparent and the window
+        showed black (CI mac build, 2026-12-17)."""
         try:
-            return img.convert_alpha() if alpha else img.convert()
+            out = img.convert_alpha()
+            if not alpha:
+                out.fill((0, 0, 0, 255),
+                         special_flags=pygame.BLEND_RGBA_MAX)
+            return out
         except Exception:
             return img
 
@@ -3037,13 +3052,22 @@ class Renderer:
         self.skip_bg = True
         if getattr(self, "_frame_canvas", None) is None or \
                 self._frame_canvas.get_size() != (w, h):
-            self._frame_canvas = pygame.Surface(
-                (w, h), pygame.SRCALPHA)
+            # opaque canvas: an SRCALPHA canvas keeps alpha<255
+            # where text/effects blit, and macOS compositing
+            # showed those areas as black/color blocks
+            self._frame_canvas = pygame.Surface((w, h))
         canvas = self._frame_canvas
         game = app.game
         use_static = app.screen == "game" and game.chart is not None \
             and game.mode in ("play", "countdown", "ready",
                               "practice")
+        # The canvas is prefilled with the opaque background crop
+        # instead of starting transparent: text blitted onto a
+        # transparent canvas keeps RGB with alpha=0 outside the
+        # glyphs, and macOS SDL compositing showed those pixels
+        # as solid color blocks over a black window (CI mac
+        # build, 2026-12-17; Windows was fine). Everything the
+        # window finally receives is opaque.
         if use_static:
             key = (dst.get_size(), round(k, 3), id(game.chart),
                    game.scroll, game.speed, game.keysound,
@@ -3052,7 +3076,8 @@ class Renderer:
                    app.settings.get("frosted_opacity_pct"))
             if getattr(self, "_static_key", None) != key:
                 self._static_build = True
-                canvas.fill((0, 0, 0, 0))
+                canvas.blit(self._background(*dst.get_size()),
+                            (-x, -y))
                 with _scaled_draw(k):
                     self.draw_app(ScaledSurf(canvas, k), app, fps,
                                   refresh_hz)
@@ -3062,7 +3087,7 @@ class Renderer:
                 static.blit(canvas, (x, y))
                 self._static_frame, self._static_key = static, key
             dst.blit(self._static_frame, (0, 0))
-            canvas.fill((0, 0, 0, 0))
+            canvas.blit(self._static_frame, (-x, -y))
             self._dynamic_only = True
             with _scaled_draw(k):
                 self.draw_app(ScaledSurf(canvas, k), app, fps,
@@ -3071,18 +3096,22 @@ class Renderer:
             dst.blit(canvas, (x, y))
             self.ui_scale = 1.0
             return
-        canvas.fill((0, 0, 0, 0))
-        with _scaled_draw(k):
-            self.draw_app(ScaledSurf(canvas, k), app, fps,
-                          refresh_hz)
-        kind, accent = getattr(self, "present_bg",
-                               ("app", (96, 176, 224)))
-        if kind == "game":
+        # background first (accent must match the screen's own
+        # _app_bg call in draw_app), then components over its crop
+        if app.screen == "game" and game.mode != "results":
             dst.blit(self._background(*dst.get_size()), (0, 0))
         else:
+            accent = {"detail": CANDY_CYAN,
+                      "loading": CANDY_CYAN,
+                      "settings": CANDY_MINT}.get(
+                          app.screen, (96, 176, 224))
             self.skip_bg = False
             self._app_bg(dst, accent=accent, glass=False)
             self.skip_bg = True
+        canvas.blit(dst, (-x, -y))
+        with _scaled_draw(k):
+            self.draw_app(ScaledSurf(canvas, k), app, fps,
+                          refresh_hz)
         dst.blit(canvas, (x, y))
         self.ui_scale = 1.0
 
@@ -3306,7 +3335,7 @@ class Renderer:
                 import io
                 src = io.BytesIO(bg_path) if isinstance(
                     bg_path, (bytes, bytearray)) else bg_path
-                raw = pygame.image.load(src).convert()
+                raw = self._convert(pygame.image.load(src))
             except Exception:
                 raw = False
             if raw:
