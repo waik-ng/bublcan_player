@@ -28,7 +28,15 @@ def resource_path(name):
     """Bundled read-only asset (icon.png, can_bg.png): inside the
     PyInstaller bundle when frozen, next to the source in dev."""
     base = getattr(sys, "_MEIPASS", APP_DIR)
-    return os.path.join(base, name)
+    cand = os.path.join(base, name)
+    if os.path.exists(cand):
+        return cand
+    # macOS .app: PyInstaller puts datas in Contents/Resources,
+    # while _MEIPASS points at Contents/Frameworks
+    alt = os.path.join(os.path.dirname(base), "Resources", name)
+    if os.path.exists(alt):
+        return alt
+    return cand
 
 
 def data_dir():
