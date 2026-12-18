@@ -49,7 +49,44 @@ LANE_KEYS = [pygame.K_w, pygame.K_e, pygame.K_r, pygame.K_SPACE,
              pygame.K_u, pygame.K_i, pygame.K_o]
 LANE_LABELS = ["W", "E", "R", "SPC", "U", "I", "O"]
 # O2Jam-style beam colors, three only: blue, white, gold (center)
-BUILD = "2026-12-17 21:32"
+BUILD = "2026-12-18 11:24"
+# Debug logging (first-note hitch diagnosis, 2026-12-18; kept, default off).
+# NOT for repo release: enabled only via BUBLCAN_DEBUG_LOG=1 env or
+# --debug-log flag; default off with a single flag check overhead.
+DEBUG_LOG = os.environ.get("BUBLCAN_DEBUG_LOG") == "1"
+_debug_log_fh = None
+_debug_t0 = time.perf_counter()
+_debug_seen = set()
+
+def dlog(msg):
+    global _debug_log_fh
+    if not DEBUG_LOG:
+        return
+    try:
+        if _debug_log_fh is None:
+            path = os.path.join(library.data_dir(), "debug.log")
+            _debug_log_fh = open(path, "a", buffering=1)
+            _debug_log_fh.write(
+                f"\n=== debug log start build {BUILD} "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        _debug_log_fh.write(
+            f"{time.perf_counter() - _debug_t0:9.3f} {msg}\n")
+    except Exception:
+        pass
+
+def dlog_once(key, msg):
+    if DEBUG_LOG and key not in _debug_seen:
+        _debug_seen.add(key)
+        dlog(msg)
+
+if DEBUG_LOG:
+    import gc as _gc_dbg
+    _gc_dbg.callbacks.append(
+        lambda phase, info: dlog(
+            f"gc {phase} gen={info.get('generation')} "
+            f"collected={info.get('collected')} "
+            f"uncollectable={info.get('uncollectable')}"))
+
 BEAM_COLORS = [(240, 244, 255), (70, 150, 255), (240, 244, 255),
                (255, 205, 70), (240, 244, 255), (70, 150, 255),
                (240, 244, 255)]
@@ -205,6 +242,9 @@ class ClockEngine:
     def clear_voices(self):
         pass
 
+    def fade_voices(self):
+        pass
+
     @property
     def ended(self):
         return (self.buf is not None and not self.loop
@@ -253,6 +293,13 @@ class VoiceMixer:
     def clear(self):
         with self._lock:
             self._voices.clear()
+
+    def fade_all(self, sr):
+        """Fade every voice out over FADE_SEC (song end)."""
+        with self._lock:
+            for voice in self._voices.values():
+                if voice[2] is None:
+                    voice[2] = int(self.FADE_SEC * sr)
 
     def mix(self, outdata, frames, sr):
         """Mix active voices into outdata[:frames]; soft-limit."""
@@ -357,6 +404,7 @@ class SoundDeviceEngine:
         self.play_voice(buf, self._sfx_counter)
 
     def play_voice(self, buf, voice_id):
+        dlog_once("first_voice", f"first keysound voice {voice_id}")
         self._mixer.play(buf, voice_id)
 
     def stop_voice(self, voice_id):
@@ -364,6 +412,9 @@ class SoundDeviceEngine:
 
     def clear_voices(self):
         self._mixer.clear()
+
+    def fade_voices(self):
+        self._mixer.fade_all(self.sr)
 
     def _callback(self, outdata, frames, _time, _status):
         outdata[:] = 0
@@ -517,6 +568,11 @@ class Game:
         self.miss_window = MISS_WINDOW            # = GOOD window
         self.countdown_until = 0.0  # wall time when countdown ends
         self.countdown_total = 3.0
+        self.chart_path = None      # path of loaded chart (replay)
+        self.replay_mode = False    # playing back last_replay
+        self._replay_inputs = []    # recorded [t, lane, 1/0]
+        self._replay_playback = None  # (inputs, next_index)
+        self._judge_pos = None      # replay: exact recorded time
         self.on_finish = None       # callback(result_dict)
         self.on_scroll_change = None
         self.result = None          # last finished run summary
@@ -538,6 +594,7 @@ class Game:
         self._holding = []
         self._seen_loop_count = 0
         self._results_recorded = False
+        self._replay_inputs = []
 
     @staticmethod
     def prepare(path, speed, keysound, progress=None, cancelled=None):
@@ -577,6 +634,9 @@ class Game:
         self.keysound = prep["keysound"]
         if scroll:
             self.scroll = scroll
+        self.chart_path = prep["path"]
+        self.replay_mode = False
+        self._replay_playback = None
         self.chart = prep["chart"]
         self.sections = prep["sections"]
         self.loop_section = None
@@ -660,7 +720,12 @@ class Game:
     # ------------------------------------------------------- position
     @property
     def pos(self):
-        """Current position in musical seconds (100% timeline)."""
+        """Current position in musical seconds (100% timeline).
+        During replay input firing, the recorded timestamp wins so
+        judgment reproduces the original run exactly instead of
+        depending on frame granularity."""
+        if self._judge_pos is not None:
+            return self._judge_pos
         return self.engine.position() * self.speed + self.offset_ms / 1000.0
 
     @property
@@ -765,7 +830,7 @@ class Game:
                     and self.loop_section.idx < 0)
         self.loop_section = None
         self.engine.clear_loop()
-        self.engine.clear_voices()
+        self.engine.fade_voices()
         self.engine.pause()
         self.mode = "learning"
         if was_trim:
@@ -862,14 +927,17 @@ class Game:
         if not early:
             self._flush_unresolved()
         self.engine.pause()
-        # voices keep ringing out (uh-oh / last keysound); the
-        # stream keeps mixing while the song clock is paused
-        self._flush_section_results()
+        # cut leftover keysound/uh-oh tail with a 30ms fade so
+        # results don't ring over the previous song (user report)
+        self.engine.fade_voices()
+        if not self.replay_mode:
+            self._flush_section_results()
         _acc_entry = library.make_score_entry(
             self.counts, self.total_notes, self.max_combo,
             self.scroll, 1.0)
         _record = _acc_entry["accuracy"] >= 0.60
-        if _record and self.loop_section is None and self._run_events:
+        if _record and self.loop_section is None and self._run_events \
+                and not self.replay_mode:
             practice.record_play(
                 self.stats, self.chart.song_key, self._run_events,
                 speed_pct=int(round(self.speed * 100)))
@@ -887,7 +955,17 @@ class Game:
             self.scroll, completion)
         self.result = dict(entry, early=early,
                            speed_pct=int(round(self.speed * 100)),
-                           total_notes=self.total_notes, rank=None)
+                           total_notes=self.total_notes, rank=None,
+                           replay=self.replay_mode)
+        # last-play replay: formal runs only (early Esc end keeps
+        # whatever was played); replay playback never overwrites
+        if (not self.replay_mode and not self.demo_auto
+                and not self.demo_sandbox
+                and self.loop_section is None and self.chart_path):
+            try:
+                library.save_last_replay(self.replay_data())
+            except OSError:
+                pass
         self.mode = "results"
         if self.on_finish:
             self.on_finish(self.result)
@@ -1122,6 +1200,7 @@ class Game:
         self.held.discard(lane)
         if self.mode != "play" or not self.chart:
             return
+        self._record_input(lane, False)
         pos = self.pos
         for ns in list(self._holding):
             if ns.note.lane != lane:
@@ -1263,9 +1342,74 @@ class Game:
         while len(self._empty_clips) > 64:
             self._empty_clips.pop(next(iter(self._empty_clips)))
 
+    # -------------------------------------------------------- replay
+    def _recording_replay(self):
+        """Formal play only: not practice/preview/demo/replay."""
+        return (self.mode == "play" and self.chart is not None
+                and self.loop_section is None
+                and not self.demo_auto and not self.demo_sandbox
+                and not self.replay_mode and self.engine.playing)
+
+    def _record_input(self, lane, pressed):
+        if self._recording_replay():
+            self._replay_inputs.append(
+                [round(self.pos, 4), int(lane), 1 if pressed else 0])
+
+    def replay_data(self):
+        return {
+            "version": 1,
+            "path": self.chart_path,
+            "title": self.chart.title if self.chart else "",
+            "speed_pct": int(round(self.speed * 100)),
+            "scroll": self.scroll,
+            "keysound": bool(self.keysound),
+            "offset_ms": self.offset_ms,
+            "judge_ms": [round(w * 1000) for w, _g
+                         in self.judge_windows],
+            "inputs": list(self._replay_inputs),
+        }
+
+    def start_replay_playback(self, replay):
+        """Arm recorded inputs; update() feeds them through the
+        normal press/release path at their musical times."""
+        inputs = sorted(
+            ([float(t), int(lane), int(down)]
+             for t, lane, down in replay.get("inputs", [])),
+            key=lambda e: e[0])
+        self.replay_mode = True
+        self._replay_playback = [inputs, 0]
+        self._say(f"Replay: {replay.get('title', '')}  "
+                  f"(Esc: back to menu)")
+
+    def stop_replay_playback(self):
+        self.replay_mode = False
+        self._replay_playback = None
+        self.held.clear()
+
+    def _replay_autoplay(self, pos):
+        inputs, idx = self._replay_playback
+        while idx < len(inputs) and inputs[idx][0] <= pos:
+            t, lane, down = inputs[idx]
+            idx += 1
+            # judge at the recorded musical time, not frame pos:
+            # frame-granular firing shifted PERFECT/GREAT counts
+            self._judge_pos = t
+            try:
+                if down:
+                    self.held.add(lane)
+                    self.press_lane(lane)
+                else:
+                    self.key_up(lane)
+            finally:
+                self._judge_pos = None
+        self._replay_playback[1] = idx
+
     def press_lane(self, lane):
         if self.mode != "play" or not self.chart:
             return
+        dlog_once("first_press",
+                  f"first press lane={lane} pos={self.pos:.3f}")
+        self._record_input(lane, True)
         pos = self.pos
         best, best_dt = None, None
         # search pending notes near pos in this lane
@@ -1385,6 +1529,8 @@ class Game:
         if self.mode != "play" or not self.chart:
             return
         pos = self.pos
+        if self.replay_mode and self._replay_playback is not None:
+            self._replay_autoplay(pos)
         if self.demo_auto:
             self._demo_autoplay(pos)
         if self.loop_section is not None \
@@ -2146,6 +2292,7 @@ class Renderer:
         self._ghosts.append((lane, grade, time.perf_counter()))
 
     def spawn(self, kind, lane, grade):
+        dlog_once("first_spawn", f"first effect spawn {kind} {grade}")
         count = 0
         speed = 0
         if grade != "MISS":
@@ -2297,6 +2444,7 @@ class Renderer:
         scaled = max(6, round(size * k))
         key = (scaled, bold)
         if key not in self.fonts:
+            dlog(f"font cache miss size={scaled} bold={bold}")
             if len(self.fonts) > 64:
                 self.fonts.clear()
             self.fonts[key] = _FallbackFont(scaled, bold)
@@ -2985,6 +3133,7 @@ class Renderer:
                 and getattr(self, "_prewarmed_for", None) is not \
                 app.game.chart:
             self._prewarmed_for = app.game.chart
+            dlog("countdown prewarm start")
             self.ui_scale = k
             for n in range(2, 20):
                 self._combo_img(str(n), 96)
@@ -3076,6 +3225,7 @@ class Renderer:
                    app.settings.get("frosted_opacity_pct"))
             if getattr(self, "_static_key", None) != key:
                 self._static_build = True
+                dlog("static layer rebuild")
                 canvas.blit(self._background(*dst.get_size()),
                             (-x, -y))
                 with _scaled_draw(k):
@@ -3190,23 +3340,27 @@ class Renderer:
         _n = len(app.index.entries)
         self._text(surf, f"{_n} song{'s' if _n != 1 else ''} indexed",
                    62, 314, 18, DIM)
+        replay = getattr(app, "last_replay", None)
         items = [("Play", "browse the library"),
+                 ("Replay", (f"last play: {replay.get('title') or ''}"
+                             if replay else "no replay yet")),
                  ("Settings", "keys, scroll preset, library"),
                  ("Quit", "")]
-        y = 340
+        y = 312
         for i, (label, sub) in enumerate(items):
             sel = i == app.menu_cursor
-            rect = pygame.Rect(560, y, 440, 78)
+            rect = pygame.Rect(560, y, 440, 70)
             self._draw_skew_tile(
-                surf, rect.x, y, 440, 78, 26,
+                surf, rect.x, y, 440, 70, 26,
                 PANEL_SEL if sel else PANEL,
                 CANDY_CYAN if sel else (196, 216, 228))
-            self._text(surf, label, rect.x + 40, y + 10, 30,
+            self._text(surf, label, rect.x + 40, y + 8, 30,
                        (28, 52, 86) if sel else (90, 110, 140), sel)
             if sub:
-                self._text(surf, sub, rect.x + 40, y + 48, 16, DIM)
+                self._text(surf, sub, rect.x + 40, y + 42, 16, DIM,
+                           max_w=360)
             app.click_regions.append((rect, "menu", i))
-            y += 96
+            y += 84
         self._text(surf, "Up/Down select · Enter confirm", 60, h - 44, 17, DIM)
 
     def _draw_density(self, surf, entry, x, y, w, hgt):
@@ -3793,14 +3947,25 @@ class Renderer:
         x0, lane_w, judge_y = self._lane_geometry(w, h)
         field_w = lane_w * 7
         cx = x0 + field_w // 2
-        overlay = pygame.Surface((field_w, judge_y), pygame.SRCALPHA)
-        overlay.fill((58, 36, 66, 150))
-        surf.blit(overlay, (x0, 0))
+        okey = (field_w, judge_y)
+        overlay = getattr(self, "_countdown_overlay", None)
+        if overlay is None or overlay[0] != okey:
+            ov = pygame.Surface((field_w, judge_y), pygame.SRCALPHA)
+            ov.fill((58, 36, 66, 150))
+            overlay = self._countdown_overlay = (okey, ov)
+        surf.blit(overlay[1], (x0, 0))
         left = app.game.countdown_left()
         n = max(1, math.ceil(left))
         frac = left - math.floor(left)
-        size = int(150 + 60 * frac)
-        img = self._combo_img(str(n), size)
+        # render digit once at max size, scale image for the
+        # shrink animation (per-frame font sizes caused a font
+        # cache miss + gradient rebuild every frame, ~14ms)
+        base = self._combo_img(str(n), 210)
+        raw = base.surf if isinstance(base, ScaledImg) else base
+        scale = (150 + 60 * frac) / 210.0
+        img = pygame.transform.smoothscale(
+            raw, (max(1, int(raw.get_width() * scale)),
+                  max(1, int(raw.get_height() * scale))))
         cy = judge_y // 2
         surf.blit(img, (cx - img.get_width() // 2,
                         cy - img.get_height() // 2 - 40))
@@ -4251,7 +4416,7 @@ class Renderer:
             text = str(game.combo)
             age = time.perf_counter() - self._combo_pop_t
             pop = 1.0 + 0.20 * max(0.0, 1.0 - age / 0.16) ** 1.5
-            size = int(96 * pop)
+            size = int(96 * pop) // 4 * 4
             img = self._combo_img(text, size)
             outline = self.font(size, True).render(text, True, (18, 22, 34))
             tx = self._field_center(w, h) - img.get_width() // 2
@@ -4268,7 +4433,7 @@ class Renderer:
                          "BAD": (255, 120, 140)}[grade]
                 text = grade if grade in ("MISS", "BAD") or \
                     not game.debug else f"{grade} {dt_ms:+.0f}ms"
-                pop = int(34 + 16 * max(0.0, 1.0 - age / 0.18))
+                pop = int(34 + 16 * max(0.0, 1.0 - age / 0.18)) // 2 * 2
                 img = self.font(pop, True).render(text, True, color)
                 outline = self.font(pop, True).render(text, True, (10, 10, 16))
                 tx = self._field_center(w, h) - img.get_width() // 2
@@ -4285,9 +4450,12 @@ class Renderer:
                 surf, game, None, self._learning_panel_rect(w, h),
                 looping=True)
         elif w >= 900:
-            self._draw_panel(surf, game)
+            if getattr(self, "_dynamic_only", False):
+                self._draw_panel_dynamic(surf, game)
+            else:
+                self._draw_panel(surf, game)
         # progress bar under the play field, with time
-        pos = max(0.0, game.pos)
+        pos = max(0.0, min(game.pos, chart.duration))
         frac = max(0.0, min(1.0, pos / chart.duration)) \
             if chart.duration else 0
         x0, lane_w, _jy = self._lane_geometry(w, h)
@@ -4332,6 +4500,59 @@ class Renderer:
                     text = f"{LANE_LABELS[lane]} empty press - {-nearest_ms:.0f}ms late"
                 img = self.font(20, True).render(text, True, WEAK)
                 surf.blit(img, ((w - img.get_width()) // 2, int(h * 0.62)))
+
+    def _draw_panel_dynamic(self, surf, game):
+        """Per-frame panel update over the static panel: only
+        counts, accuracy, max combo, settings lines."""
+        w, h = surf.get_size()
+        panel = self._side_panel_rect(w, h)
+        px, pw = panel.x, panel.w
+        if pw < 240:
+            return
+        s = panel.h / 662.0
+        def Y(dy):
+            return int(36 + (dy - 36) * s)
+        def F(size):
+            return max(11, int(round(size * s)))
+        def erase(y, height):
+            pygame.draw.rect(surf, PANEL,
+                             (px + 8, Y(y), pw - 16, int(height * s)))
+        rows = [("PERFECT", (18, 132, 178)), ("GREAT", (22, 150, 84)),
+                ("GOOD", (196, 132, 10)), ("MISS", WEAK),
+                ("BAD", (220, 70, 110))]
+        total = max(1, sum(game.counts.values()))
+        for i, (name, color) in enumerate(rows):
+            y = Y(202 + i * 42)
+            n = game.counts[name]
+            erase(202 + i * 42, 40)
+            surf.blit(self.font(F(19), True).render(name, True, color),
+                      (px + 20, y))
+            img = self.font(F(19), True).render(str(n), True, TEXT)
+            surf.blit(img, (px + pw - 20 - img.get_width(), y))
+            bar_y = y + int(24 * s)
+            pygame.draw.rect(surf, (224, 233, 238),
+                             (px + 20, bar_y, pw - 40, max(3, int(7 * s))),
+                             border_radius=4)
+            pygame.draw.rect(surf, color,
+                             (px + 20, bar_y, int((pw - 40) * n / total),
+                              max(3, int(7 * s))),
+                             border_radius=4)
+        erase(456, 96)
+        acc = game.accuracy()
+        text = f"{acc * 100:.1f}%" if acc is not None else "--.-%"
+        surf.blit(self._combo_img(text, F(50), candy=True), (px + 20, Y(456)))
+        surf.blit(self.font(F(18)).render(f"max combo {game.max_combo}",
+                                          True, DIM), (px + 20, Y(524)))
+        erase(614, 72)
+        line1 = self._fit(f"BPM {int(round(game.speed * 100))}%   "
+                          f"scroll x{fmt_scroll(game.scroll)}", F(20), False, pw - 40)
+        surf.blit(self.font(F(20)).render(line1, True, TEXT),
+                  (px + 20, Y(614)))
+        line2 = self._fit(f"keysound {'ON' if game.keysound else 'OFF'} (F8) · "
+                          f"offset {game.offset_ms:+.0f}ms",
+                          F(18), False, pw - 40)
+        surf.blit(self.font(F(18)).render(line2, True, DIM),
+                  (px + 20, Y(648)))
 
     def _draw_panel(self, surf, game):
         w, h = surf.get_size()
@@ -4938,6 +5159,7 @@ class App:
         self.demo_at = 0.0
         self.demo_queue = []        # (time, callable) UI steps
         self.menu_cursor = 0
+        self.last_replay = library.load_last_replay()
         self.message = ""
         self.message_until = 0.0
         # select state
@@ -5049,6 +5271,37 @@ class App:
     def say(self, text, seconds=3.0):
         self.message = text
         self.message_until = time.perf_counter() + seconds
+
+    def _to_detail_guarded(self):
+        """Return to detail swallowing Esc for 0.5 s, so a queued
+        or double Esc cannot cascade detail -> select -> menu."""
+        self.screen = "detail"
+        self._esc_guard_until = time.perf_counter() + 0.5
+
+    def refresh_last_replay(self):
+        self.last_replay = library.load_last_replay()
+
+    def start_replay(self):
+        replay = self.last_replay or library.load_last_replay()
+        self.last_replay = replay
+        if not replay:
+            self.say("No replay yet - play a song first")
+            return False
+        path = replay.get("path") or ""
+        probe = path.split("#")[0] if "#" in path else path
+        if not os.path.isfile(probe):
+            self.say("Replay chart file not found", 5)
+            return False
+        self._stop_preview()
+        speed_pct = int(max(library.SPEED_MIN_PCT, min(
+            library.SPEED_MAX_PCT, replay.get("speed_pct", 100))))
+        self.loading = {
+            "key": (path, speed_pct, bool(replay.get("keysound", True))),
+            "purpose": "replay", "countdown": 3.0, "replay": replay}
+        self.screen = "loading"
+        self._ensure_load_worker()
+        self._request_load(self.loading["key"])
+        return True
 
     def save_all(self):
         if self.demo_sandbox:
@@ -5443,8 +5696,12 @@ class App:
                     job["key"] != self.loading["key"]:
                 continue
             if job.get("error"):
+                purpose = (self.loading or {}).get("purpose")
                 self.loading = None
-                self.screen = "detail"
+                if purpose == "replay":
+                    self.screen = "menu"
+                else:
+                    self._to_detail_guarded()
                 self.say(f"Load failed: {job['error']}", 6)
             elif job.get("prep") is not None:
                 self._begin_loaded(job["prep"])
@@ -5456,9 +5713,23 @@ class App:
     def _begin_loaded(self, prep):
         """UI thread: install prepared song, start countdown tail."""
         loading, self.loading = self.loading, None
-        self.game.apply_prepared(prep, scroll=self.detail_scroll,
-                                 autoplay=False)
+        replay = loading.get("replay") if \
+            loading["purpose"] == "replay" else None
+        self.game.apply_prepared(
+            prep,
+            scroll=(replay.get("scroll") if replay
+                    else self.detail_scroll),
+            autoplay=False)
         self.screen = "game"
+        if replay is not None:
+            self.game.offset_ms = float(replay.get("offset_ms", 0.0))
+            judge = replay.get("judge_ms") or []
+            if len(judge) == 3:
+                self.game.set_judge_windows_ms(*judge)
+            self.game.bpm_locked = True
+            self.game.start_replay_playback(replay)
+            self.game.start_countdown(loading["countdown"])
+            return
         if loading["purpose"] == "learning":
             self.game.mode = "play"
             self.game.engine.pause()
@@ -5471,8 +5742,12 @@ class App:
     def cancel_loading(self):
         """Esc on loading screen: back to detail. The render keeps
         going as a preload (re-Enter adopts it), nothing starts."""
+        purpose = (self.loading or {}).get("purpose")
         self.loading = None
-        self.screen = "detail"
+        if purpose == "replay":
+            self.screen = "menu"
+            return
+        self._to_detail_guarded()
         self._schedule_preload()
 
     def start_play(self, learning=False):
@@ -5516,6 +5791,9 @@ class App:
             self.save_all()
 
     def _record_finish(self, result):
+        self.refresh_last_replay()
+        if result.get("replay"):
+            return          # replay never writes the leaderboard
         if self.detail is None or result.get("accuracy", 0) < 0.60:
             return
         key = self.song_key(self.detail)
@@ -5557,7 +5835,7 @@ class App:
                 self.demo_queue.append((now + 0.5 * (i + 1),
                     lambda d=delta: setattr(
                         self, "menu_cursor",
-                        max(0, min(2, self.menu_cursor + d)))
+                        max(0, min(3, self.menu_cursor + d)))
                     or self.play_ui_tick()))
             self.demo_phase, self.demo_at = "select", now + 2.7
         elif phase == "select":
@@ -5989,7 +6267,7 @@ class App:
         return True
 
     def _key_menu(self, key):
-        items = ["play", "settings", "quit"]
+        items = ["play", "replay", "settings", "quit"]
         if key == pygame.K_UP:
             self.menu_cursor = (self.menu_cursor - 1) % len(items)
             self.play_ui_tick()
@@ -6002,6 +6280,8 @@ class App:
                 self.screen = "select"
                 self.refresh_entries(keep_cursor=True)
                 self._settle_select_visual()
+            elif choice == "replay":
+                self.start_replay()
             elif choice == "settings":
                 self.screen = "settings"
             else:
@@ -6435,19 +6715,30 @@ class App:
         key, game = event.key, self.game
         if game.mode == "results":
             if key in (pygame.K_RETURN, pygame.K_ESCAPE):
-                self.screen = "detail"
-                self._esc_guard_until = time.perf_counter() + 0.5
-                self._refresh_detail_scroll()
+                if game.replay_mode:
+                    game.stop_replay_playback()
+                    self.apply_settings()
+                    self.screen = "menu"
+                else:
+                    self._to_detail_guarded()
+                    self._refresh_detail_scroll()
             elif key == self.binding("restart"):
-                self.start_play()
+                if game.replay_mode:
+                    self.start_replay()
+                else:
+                    self.start_play()
             elif key == self.binding("quit"):
                 return False
             return True
         if game.mode == "countdown":
             if key == pygame.K_ESCAPE or key == self.binding("end_song"):
                 game.cancel_countdown()
-                self.screen = "detail"
-                self._esc_guard_until = time.perf_counter() + 0.5
+                if game.replay_mode:
+                    game.stop_replay_playback()
+                    self.apply_settings()
+                    self.screen = "menu"
+                else:
+                    self._to_detail_guarded()
             return True
         if game.mode == "learning":
             mod = getattr(event, "mod", 0) or 0
@@ -6469,18 +6760,24 @@ class App:
             elif key == pygame.K_ESCAPE:
                 game.exit_learning()
                 if self.detail is not None and not game.playing:
-                    self.screen = "detail"
-                    self._esc_guard_until = \
-                        time.perf_counter() + 0.5
+                    self._to_detail_guarded()
             return True
         # playing
+        if game.replay_mode and key in LANE_KEYS:
+            return True     # replay drives the lanes itself
         if key in LANE_KEYS:
             lane = LANE_KEYS.index(key)
             game.held.add(lane)
             game.press_lane(lane)
             return ("lane", lane)
         if key == pygame.K_ESCAPE or key == self.binding("end_song"):
-            if game.loop_section is not None:
+            if game.replay_mode:
+                game.stop_replay_playback()
+                game.engine.pause()
+                game.engine.clear_voices()
+                self.apply_settings()
+                self.screen = "menu"
+            elif game.loop_section is not None:
                 game.exit_section_loop()
             else:
                 game.finish_run(early=True)   # early end still ranks
@@ -6491,7 +6788,10 @@ class App:
         if key == self.binding("pause"):
             game.toggle_pause()
         elif key == self.binding("restart"):
-            self.start_play()
+            if game.replay_mode:
+                self.start_replay()
+            else:
+                self.start_play()
         elif key == self.binding("scroll_down") and \
                 mod & pygame.KMOD_SHIFT:
             game.offset_ms -= 5
@@ -6669,6 +6969,9 @@ def main(argv=None):
                              "then learning practice at 50%%")
     parser.add_argument("--ghost", action="store_true",
                         help="show accompaniment notes faintly")
+    parser.add_argument("--debug-log", action="store_true",
+                        help="write debug.log for hitch "
+                             "diagnosis (not for release)")
     parser.add_argument("--debug", action="store_true",
                         help="show empty-press timing diagnostic (F9 toggles)")
     parser.add_argument("--encoding", default=None,
@@ -6678,6 +6981,9 @@ def main(argv=None):
                         help='lane keys as 7 characters, space = spacebar '
                              '(default "wer uio"; e.g. --keys "sdf jkl")')
     args = parser.parse_args(argv)
+    if getattr(args, "debug_log", False):
+        globals()["DEBUG_LOG"] = True
+        dlog("debug log enabled via --debug-log")
 
     pygame.init()
     # Critical on Windows with a CJK IME active: text input makes the
@@ -6844,7 +7150,9 @@ def main(argv=None):
                 app.game.learn_previewing
                 or app.game.loop_section is not None)))
         pygame.mouse.set_visible(not _hide_mouse)
+        _dbg_t = time.perf_counter() if DEBUG_LOG else 0
         app.update(pressed=pygame.key.get_pressed())
+        _dbg_update = time.perf_counter() - _dbg_t if DEBUG_LOG else 0
         game = app.game
         for ev in game.events:
             kind, lane, grade = ev[0], ev[1], ev[2]
@@ -6878,10 +7186,21 @@ def main(argv=None):
                 screen = pygame.display.set_mode(pending_resize,
                                                  flags)
                 pending_resize = None
+        _dbg_t = time.perf_counter() if DEBUG_LOG else 0
         renderer.draw_frame(
             screen, app, fps, refresh_hz,
             app.settings.get("content_scale", 1.0))
         pygame.display.flip()
+        if DEBUG_LOG:
+            _dbg_draw = time.perf_counter() - _dbg_t
+            _in_window = app.screen == "game" and app.game.mode in (
+                "countdown", "ready", "play") and (
+                app.game.mode != "play" or app.game.pos < 10.0)
+            if _in_window and (dt * 1000 > 12 or _dbg_draw * 1000 > 12):
+                dlog(f"slow frame mode={app.game.mode} "
+                     f"pos={app.game.pos:.3f} dt={dt*1000:.1f}ms "
+                     f"update={_dbg_update*1000:.1f}ms "
+                     f"draw+flip={_dbg_draw*1000:.1f}ms fps={fps:.0f}")
     app._scan_cancel = True
     app.save_all()
     if isinstance(engine, SoundDeviceEngine):

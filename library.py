@@ -440,6 +440,24 @@ def save_scores(scores, path=None):
     _save_json(_path("scores.json", path), scores)
 
 
+# ------------------------------------------------------------ replay
+def last_replay_path(path=None):
+    return path or os.environ.get("VOS_LAST_REPLAY") or \
+        os.path.join(data_dir(), "last_replay.json")
+
+
+def load_last_replay(path=None):
+    data = _load_json(last_replay_path(path), {})
+    if not isinstance(data, dict) or not data.get("path") or \
+            not isinstance(data.get("inputs"), list):
+        return None
+    return data
+
+
+def save_last_replay(replay, path=None):
+    _save_json(last_replay_path(path), replay)
+
+
 def song_record(scores, song_key):
     return scores["songs"].setdefault(song_key, {"speeds": {}})
 

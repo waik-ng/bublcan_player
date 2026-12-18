@@ -7,6 +7,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.setdefault(
     "VOS_PRACTICE_STATS",
     os.path.join(tempfile.mkdtemp(), "practice_stats.json"))
+os.environ.setdefault(
+    "VOS_LAST_REPLAY",
+    os.path.join(tempfile.mkdtemp(), "last_replay.json"))
 import pygame
 pygame.init()
 screen = pygame.display.set_mode((1280, 800))
@@ -2199,6 +2202,8 @@ try:
     _lg.engine.pause()
     _esc_app = _types.SimpleNamespace(
         game=_lg, detail=object(), screen="game")
+    _esc_app._to_detail_guarded = \
+        lambda: App._to_detail_guarded(_esc_app)
     assert App._key_game(_esc_app, pygame.event.Event(
         pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0)) is True
     assert _esc_app.screen == "detail"
@@ -2388,4 +2393,52 @@ finally:
     _synth._ojn_decoded = _real_decoded
     _synth._ojn_gain_cache.clear()
 print("ojn gain staging ok")
+
+# last-play replay: record a formal run on the bundled demo,
+# then play the inputs back and require identical judgment counts;
+# replay finish must not overwrite the saved replay
+import library as _lib
+_demo = os.path.join(os.path.dirname(__file__), "..",
+                     "songs", "demo", "demo.vos")
+_rg = Game(ClockEngine(), has_audio=False)
+_rg.load(_demo)
+_events = []
+for _i, _ns in enumerate(list(_rg.note_states)):
+    if _ns.state == "covered":
+        continue
+    # off-frame press times near grade boundaries: replay must
+    # judge at recorded t, not frame pos, or counts shift
+    _off = (0.037, -0.041, 0.077, -0.083)[_i % 4]
+    _events.append((_ns.note.t + _off, _ns.note.lane, 1))
+    _events.append((_ns.note.t + _ns.note.dur + _off,
+                    _ns.note.lane, 0))
+for _t, _lane, _down in sorted(_events):
+    _rg.engine.seek(max(0.0, _t) / _rg.speed)
+    if _down:
+        _rg.held.add(_lane)
+        _rg.press_lane(_lane)
+    else:
+        _rg.key_up(_lane)
+    _rg.update()
+_rg.engine.seek(_rg.chart.duration / _rg.speed + 1)
+_rg.update()
+assert _rg.mode == "results", _rg.mode
+_recorded_counts = dict(_rg.counts)
+_saved = _lib.load_last_replay()
+assert _saved and _saved["inputs"], _saved
+assert _saved["title"] == _rg.chart.title
+_rg2 = Game(ClockEngine(), has_audio=False)
+_rg2.load(_saved["path"], speed=_saved["speed_pct"] / 100,
+          scroll=_saved["scroll"])
+_rg2.start_replay_playback(_saved)
+_t = 0.0
+while _t < _rg2.chart.duration + 1.0 and _rg2.mode == "play":
+    _t += 1 / 30  # coarse frames
+    _rg2.engine.seek(_t / _rg2.speed)
+    _rg2.update()
+assert _rg2.mode == "results", _rg2.mode
+assert _rg2.counts == _recorded_counts, \
+    (_rg2.counts, _recorded_counts)
+assert _lib.load_last_replay()["inputs"] == _saved["inputs"]
+print("last-play replay ok", _recorded_counts)
 print("ALL SMOKE TESTS PASSED (incl. library/app)")
