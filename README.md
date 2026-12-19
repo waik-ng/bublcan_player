@@ -142,6 +142,9 @@ Running notes:
 - macOS (Apple Silicon): `BublCanPlayer-macos.zip`. Gatekeeper may
   block the unsigned app: right-click -> Open, or run
   `xattr -cr "BublCan Player.app"`.
+- MacBook built-in keyboards may drop a key when all 7 default
+  lane keys are pressed together (keyboard-matrix limit); rebind
+  the lanes in Settings or use an external keyboard.
 - A demo song is bundled in the app and is the default library
   on first launch; set Settings -> Library folder to your charts.
 - User data (settings/scores/index/practice/last replay) is kept in
