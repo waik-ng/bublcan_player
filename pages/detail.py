@@ -46,7 +46,13 @@ class DetailDraw:
             (f"BPM speed      <  {app.detail_speed}%  >",
              "locked once the song starts"),
             (f"Scroll         <  x{fmt_scroll(app.detail_scroll)}  >",
-             "auto: inverse effective BPM (Shift+F5 resets)" if
+             ("auto: " + {
+                 "constant": "constant scroll",
+                 "proportional": "proportional to effective BPM",
+                 "inverse": "inverse to effective BPM",
+             }[library.normalize_scroll_auto_mode(
+                 app.settings.get("scroll_auto_mode"))]
+              + " (Shift+F5 resets)") if
              app.detail_scroll_auto else "remembered for this speed · Shift+F5 resets to auto"),
             ("Start",
              "Enter · audio ready" if app.preload_ready()
@@ -154,7 +160,12 @@ class DetailKeys:
                                     self.detail_speed, None)
         self._refresh_detail_scroll()
         self.save_all()
-        self.say("scroll: auto (inverse effective BPM)")
+        self.say("scroll: auto (%s)" % {
+            "constant": "constant scroll",
+            "proportional": "proportional to effective BPM",
+            "inverse": "inverse to effective BPM",
+        }[library.normalize_scroll_auto_mode(
+            self.settings.get("scroll_auto_mode"))])
 
     def _load_key(self):
         if self.detail is None:

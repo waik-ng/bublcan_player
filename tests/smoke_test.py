@@ -875,29 +875,73 @@ with tempfile.TemporaryDirectory() as d:
     assert library.step_scroll(0.4, 1) == 0.5
     assert library.step_scroll(3.0, 1) == 3.0
     assert library.step_scroll(1.0, 1, step=0.1) == 1.1
-    # inverse effective BPM: preset 140 BPM @ x1.5 is the anchor;
-    # lower effective BPM -> higher auto scroll (examples at
-    # step 0.05; default step 0.25 snaps them to the grid)
-    assert library.default_scroll(140, 1.5, 140, 1.0) == 1.5
+    # proportional effective BPM: preset 140 BPM @ x1.5 is the
+    # anchor; higher effective BPM -> higher auto scroll, constant
+    # measure length (examples at step 0.05; default step 0.25
+    # snaps them to the grid, floored)
+    assert library.default_scroll(140, 1.5, 140, 1.0,
+                                  mode="proportional") == 1.5
+    assert library.default_scroll(140, 1.5, 200, 1.0, step=0.05,
+                                  mode="proportional") == 2.1
+    assert library.default_scroll(140, 1.5, 200, 0.5, step=0.05,
+                                  mode="proportional") == 1.05
+    assert library.default_scroll(140, 1.5, 400, 0.5, step=0.05,
+                                  mode="proportional") == 2.1
     assert library.default_scroll(140, 1.5, 200, 1.0,
-                                  step=0.05) == 1.05
+                                  mode="proportional") == 2.0
     assert library.default_scroll(140, 1.5, 200, 0.5,
-                                  step=0.05) == 2.1
-    assert library.default_scroll(140, 1.5, 400, 0.5,
-                                  step=0.05) == 1.05
-    assert library.default_scroll(140, 1.5, 200, 1.0) == 1.0
-    assert library.default_scroll(140, 1.5, 200, 0.5) == 2.0
-    assert library.default_scroll(140, 1.5, 70, 0.3) == 3.0
-    assert library.default_scroll(140, 1.5, 400, 1.5) == 0.4
-    assert library.default_scroll(140, 1.5, None, 0.5) == 1.5
+                                  mode="proportional") == 1.0
+    assert library.default_scroll(140, 1.5, 70, 0.3,
+                                  mode="proportional") == 0.4
+    assert library.default_scroll(140, 1.5, 400, 1.5,
+                                  mode="proportional") == 3.0
+    assert library.default_scroll(140, 1.5, None, 0.5,
+                                  mode="proportional") == 1.5
+    # default mode is constant
+    assert library.default_scroll(140, 1.5, 400, 1.5) == 1.5
+    # scroll auto modes: constant / proportional / inverse,
+    # all floored to step and clamped
+    assert library.default_scroll(200, 1.5, 100, 1.0,
+                                  mode="constant") == 1.5
+    assert library.default_scroll(200, 1.5, 300, 1.5,
+                                  mode="constant") == 1.5
+    assert library.default_scroll(200, 1.5, None, 1.0,
+                                  mode="constant") == 1.5
+    assert library.default_scroll(200, 1.0, 300, 1.0,
+                                  mode="proportional") == 1.5
+    assert library.default_scroll(200, 1.0, 100, 1.0,
+                                  mode="inverse") == 2.0
+    assert library.default_scroll(200, 1.0, 300, 1.0,
+                                  mode="inverse") == 0.5  # 0.67 floor
+    assert library.default_scroll(200, 1.0, 100, 0.5,
+                                  mode="inverse") == 3.0  # clamp
+    assert library.default_scroll(200, 1.0, 300, 1.0,
+                                  mode="junk") == 1.0  # -> constant
+    assert settings["scroll_auto_mode"] == "constant"
+    settings["scroll_auto_mode"] = "bogus"
+    library.save_settings(settings, sp)
+    assert library.load_settings(sp)["scroll_auto_mode"] == \
+        "constant"
+    settings["scroll_auto_mode"] = "constant"
+    library.save_settings(settings, sp)
+    settings = library.load_settings(sp)
+    assert settings["scroll_auto_mode"] == "constant"
+    settings["scroll_auto_mode"] = "proportional"
     scores = library.load_scores(os.path.join(d, "scores.json"))
-    # same 200 BPM song: scroll rises as BPM% drops
-    for pct, want in ((50, 2.0), (100, 1.0), (150, 0.5)):
+    # same 200 BPM song (preset 200 @ x1): scroll tracks BPM%
+    for pct, want in ((50, 0.5), (100, 1.0), (150, 1.5)):
         assert library.effective_scroll(
             scores, "song", pct, settings, 200) == (want, True)
     scroll, auto = library.effective_scroll(scores, "song", 80,
                                             settings, 140)
-    assert (scroll, auto) == (1.75, True)  # eff 112 -> 1.875 -> floor
+    assert (scroll, auto) == (0.5, True)  # eff 112 -> 0.56 -> floor
+    settings["scroll_auto_mode"] = "constant"
+    assert library.effective_scroll(
+        scores, "song", 100, settings, 300) == (1.0, True)
+    settings["scroll_auto_mode"] = "inverse"
+    assert library.effective_scroll(
+        scores, "song", 100, settings, 100) == (2.0, True)
+    settings["scroll_auto_mode"] = "proportional"
     library.set_scroll_override(scores, "song", 80, 2.0)
     scroll, auto = library.effective_scroll(scores, "song", 80,
                                             settings, 140)
@@ -907,7 +951,7 @@ with tempfile.TemporaryDirectory() as d:
                                     settings, 140)[1] is True
     library.set_scroll_override(scores, "song", 80, None)
     assert library.effective_scroll(scores, "song", 80,
-                                    settings, 140) == (1.75, True)
+                                    settings, 140) == (0.5, True)
     library.save_scores(scores, os.path.join(d, "scores.json"))
     assert library.load_scores(os.path.join(d, "scores.json")) == scores
 print("settings/scroll persistence ok")

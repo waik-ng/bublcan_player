@@ -14,7 +14,7 @@ LANE_KEYS = [pygame.K_w, pygame.K_e, pygame.K_r, pygame.K_SPACE,
              pygame.K_u, pygame.K_i, pygame.K_o]
 LANE_LABELS = ["W", "E", "R", "SPC", "U", "I", "O"]
 # O2Jam-style beam colors, three only: blue, white, gold (center)
-BUILD = "2026-12-19 11:41"
+BUILD = "2026-12-19 12:41"
 # Debug logging (first-note hitch diagnosis, 2026-12-18; kept, default off).
 # NOT for repo release: enabled only via BUBLCAN_DEBUG_LOG=1 env or
 # --debug-log flag; default off with a single flag check overhead.

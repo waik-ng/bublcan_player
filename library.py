@@ -83,6 +83,7 @@ DEFAULT_SETTINGS = {
     "default_speed_pct": 100,
     "preset_bpm": 200.0,
     "preset_scroll": 1.0,
+    "scroll_auto_mode": "constant",  # constant/proportional/inverse
     "scroll_step": 0.25,
     "fps": 120,
     "keysound": True,
@@ -231,6 +232,15 @@ def remove_recent_filter(settings, query, folder="@recent"):
 
 
 SCROLL_MIN, SCROLL_MAX, SCROLL_STEP = 0.4, 3.0, 0.25
+SCROLL_AUTO_MODES = ("constant", "proportional", "inverse")
+SCROLL_AUTO_MODE_LABELS = {"constant": "Constant",
+                           "proportional": "Proportional",
+                           "inverse": "Inverse"}
+
+
+def normalize_scroll_auto_mode(value):
+    """Saved scroll auto mode, junk/missing -> constant."""
+    return value if value in SCROLL_AUTO_MODES else "constant"
 # judgment windows (ms): sane ranges, 5 ms steps, strictly ordered
 JUDGE_RANGES = {"judge_perfect_ms": (5, 100),
                 "judge_great_ms": (10, 200),
@@ -463,6 +473,8 @@ def load_settings(path=None):
     except Exception:
         step = DEFAULT_SETTINGS["scroll_step"]
     settings["scroll_step"] = max(0.05, min(0.5, round(step, 2)))
+    settings["scroll_auto_mode"] = normalize_scroll_auto_mode(
+        settings.get("scroll_auto_mode"))
     (settings["judge_perfect_ms"], settings["judge_great_ms"],
      settings["judge_good_ms"]) = clamp_judge_windows(
         settings["judge_perfect_ms"], settings["judge_great_ms"],
@@ -582,25 +594,33 @@ def step_scroll(value, steps, step=SCROLL_STEP):
 
 
 def default_scroll(preset_bpm, preset_scroll, song_bpm, speed=1.0,
-                   step=SCROLL_STEP):
-    """Inverse-effective-BPM auto scroll, anchored to the preset.
+                   step=SCROLL_STEP, mode="constant"):
+    """Auto scroll anchored to the preset, per scroll_auto_mode.
 
-    default_scroll = preset_scroll * preset_bpm /
-    (song_bpm * speed), rounded DOWN to the scroll step
-    (rather slow than fast) and clamped
-    to the scroll range. Effective BPM (song_bpm * speed) equal
-    to preset_bpm gives preset_scroll; lowering BPM% raises
-    scroll instead of letting it drop with the tempo.
+    Effective BPM = song_bpm * speed.
+    - constant: preset_scroll (fixed fall speed / approach time)
+    - proportional: preset_scroll * eff_bpm / preset_bpm
+      (constant measure length on screen)
+    - inverse: preset_scroll * preset_bpm / eff_bpm
+      (higher BPM -> slower scroll)
+    Rounded DOWN to the scroll step (rather slow than fast) and
+    clamped to the scroll range.
     """
-    if not song_bpm or not preset_bpm or not speed:
+    mode = normalize_scroll_auto_mode(mode)
+    if mode == "constant":
+        value = preset_scroll
+    elif not song_bpm or not preset_bpm or not speed:
         return preset_scroll
-    value = preset_scroll * preset_bpm / (song_bpm * speed)
+    elif mode == "inverse":
+        value = preset_scroll * preset_bpm / (song_bpm * speed)
+    else:
+        value = preset_scroll * (song_bpm * speed) / preset_bpm
     value = math.floor(value / step + 1e-9) * step
     return max(SCROLL_MIN, min(SCROLL_MAX, round(value, 2)))
 
 
 def effective_scroll(scores, song_key, speed_pct, settings, song_bpm):
-    """Remembered manual scroll for (song, speed), else inverse auto.
+    """Remembered manual scroll for (song, speed), else auto.
 
     Auto values are computed on the fly and never stored; only
     manual overrides land in scores (rec["scroll"] is None = auto).
@@ -613,7 +633,8 @@ def effective_scroll(scores, song_key, speed_pct, settings, song_bpm):
                           song_bpm,
                           speed=speed_pct / 100.0,
                           step=settings.get("scroll_step",
-                                            SCROLL_STEP)), True
+                                            SCROLL_STEP),
+                          mode=settings.get("scroll_auto_mode")), True
 
 
 def _cow_speed_rec(scores, song_key, speed_pct):
@@ -632,7 +653,7 @@ def _cow_speed_rec(scores, song_key, speed_pct):
 
 
 def set_scroll_override(scores, song_key, speed_pct, scroll):
-    """scroll=None resets to inverse-effective-BPM auto."""
+    """scroll=None resets to auto (settings scroll_auto_mode)."""
     rec = _cow_speed_rec(scores, song_key, speed_pct)
     rec["scroll"] = None if scroll is None else \
         max(SCROLL_MIN, min(SCROLL_MAX, round(scroll, 2)))

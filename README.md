@@ -69,9 +69,13 @@ play but remain audible in the backing track.
   red AC badge for all-combo runs. Runs under 60% accuracy are not
   recorded. Delete clears the current speed's leaderboard,
   Shift+Delete clears all speeds.
-- Scroll speed auto-defaults from effective BPM (inverse relation,
-  floored to the scroll step — slower rather than faster);
-  tempo-varying songs use their fastest BPM. Manual override wins.
+- Scroll speed auto-defaults by mode (Settings -> Scroll auto
+  mode): Constant (default, fixed fall speed), Proportional to effective
+  BPM (constant measure length on screen), or Inverse (higher BPM
+  scrolls slower), anchored to the scroll preset and floored to
+  the scroll step — slower rather than faster;
+  tempo-varying songs use their fastest BPM. Manual override wins,
+  Shift+F5 on detail resets to auto.
 
 ## Gameplay
 
@@ -105,7 +109,7 @@ play but remain audible in the backing track.
 Grouped categories (lane keys, function keys, gameplay, judgment,
 audio, display, library) with Tab category jumps, hold-to-move,
 PageUp/PageDown, and mouse wheel. Includes default BPM speed,
-scroll preset, judgment windows, audio offset, FPS cap (120 by
+scroll auto mode/preset, judgment windows, audio offset, FPS cap (120 by
 default), content scale, frosted-glass opacity, background
 animation, bubble size, and UI sounds.
 

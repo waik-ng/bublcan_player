@@ -71,6 +71,10 @@ class SettingsDraw:
                     value = (app.settings.get("library_root") or "(not set)").replace("\\", "/")
                 elif target == "default_speed_pct":
                     value = f"{app.settings[target]}%"
+                elif target == "scroll_auto_mode":
+                    value = library.SCROLL_AUTO_MODE_LABELS[
+                        library.normalize_scroll_auto_mode(
+                            app.settings.get(target))]
                 elif target == "preset_bpm":
                     value = f"{app.settings[target]:.0f} BPM"
                 elif target in ("preset_scroll", "scroll_step"):
@@ -142,6 +146,7 @@ class SettingsKeys:
             rows.append(("bind", labels[action], action))
         rows += [("header", "GAMEPLAY", None),
                  ("value", "Default BPM speed", "default_speed_pct"),
+                 ("value", "Scroll auto mode", "scroll_auto_mode"),
                  ("value", "Scroll preset BPM", "preset_bpm"),
                  ("value", "Scroll preset scroll", "preset_scroll"),
                  ("value", "Scroll step", "scroll_step"),
@@ -225,6 +230,10 @@ class SettingsKeys:
             s[target] = max(library.SPEED_MIN_PCT,
                             min(library.SPEED_MAX_PCT,
                                 s[target] + 5 * delta))
+        elif target == "scroll_auto_mode":
+            modes = library.SCROLL_AUTO_MODES
+            cur = library.normalize_scroll_auto_mode(s.get(target))
+            s[target] = modes[(modes.index(cur) + delta) % len(modes)]
         elif target == "preset_bpm":
             s[target] = max(60.0, min(300.0, s[target] + 5 * delta))
         elif target == "preset_scroll":

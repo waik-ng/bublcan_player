@@ -53,7 +53,11 @@ histogram and a dual-anchor trim slider).
   combo ≥ 50.
 - Scroll is time-based (px/sec), identical across formats: same
   BPM + same scroll = same measure length on screen. Auto scroll
-  is inverse effective BPM, floored to the scroll step.
+  mode (Settings, default constant): constant (preset scroll,
+  fixed fall speed),
+  proportional to effective BPM (constant measure length), or
+  inverse (preset_scroll * preset_bpm / eff_bpm); floored to the
+  scroll step, clamped, manual override wins.
 - Displayed times are 100%-speed musical time regardless of BPM%.
 
 ## Library
