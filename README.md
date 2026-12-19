@@ -113,6 +113,13 @@ A bundled demo song (`songs/demo/demo.vos`) is the default library
 for new users. `--demo` runs a self-playing demonstration in a
 sandbox that writes nothing to disk.
 
+## Last-play replay
+
+Your last formal play is recorded automatically (settings and input
+timestamps). The main-menu **Replay** entry replays it with the same
+judgments — handy for keeping a good run. Replay playback writes no
+leaderboard or learning stats.
+
 ## Running
 
 ```bash
@@ -121,7 +128,22 @@ python player.py                 # main menu
 python player.py song.vos        # open a chart's detail page
 python player.py --library D:/songs
 python player.py --demo
+python player.py --debug-log     # optional hitch diagnostics
 ```
+
+Running notes:
+
+- Windows: `BublCanPlayer.exe`. SmartScreen may warn (unsigned):
+  More info -> Run anyway.
+- macOS (Apple Silicon): `BublCanPlayer-macos.zip`. Gatekeeper may
+  block the unsigned app: right-click -> Open, or run
+  `xattr -cr "BublCan Player.app"`.
+- A demo song is bundled in the app and is the default library
+  on first launch; set Settings -> Library folder to your charts.
+- User data (settings/scores/index/practice/last replay) is kept in
+  memory during play and written on clean exit:
+  Windows `%APPDATA%\BublCanPlayer`,
+  macOS `~/Library/Application Support/BublCanPlayer/`.
 
 ## Packaging
 

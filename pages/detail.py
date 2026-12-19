@@ -48,7 +48,7 @@ class DetailDraw:
             (f"Scroll         <  x{fmt_scroll(app.detail_scroll)}  >",
              "auto: inverse effective BPM (Shift+F5 resets)" if
              app.detail_scroll_auto else "remembered for this speed · Shift+F5 resets to auto"),
-            ("▶  Start",
+            ("Start",
              "Enter · audio ready" if app.preload_ready()
              else "Enter · preparing audio in background"),
         ]
@@ -58,8 +58,13 @@ class DetailDraw:
             r = pygame.Rect(56, y - 6, 438, 58)
             if sel:
                 self._card(surf, r, PANEL_SEL, CANDY_CYAN, radius=12)
-            self._text(surf, label, 72, y, 24 if i < 2 else 26,
-                       TEXT if sel else DIM, sel, max_w=410)
+            if i == 2:
+                self._icon_text(surf, "play", label, 72, y, 26,
+                                TEXT if sel else DIM, sel,
+                                align="left")
+            else:
+                self._text(surf, label, 72, y, 24,
+                           TEXT if sel else DIM, sel, max_w=410)
             self._text(surf, sub, 72, y + 32, 15, DIM, max_w=410)
             app.click_regions.append(
                 (r, "play" if i == 2 else "detail_row", i))

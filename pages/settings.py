@@ -36,17 +36,32 @@ class SettingsDraw:
                 rows[start:start + visible], start=start):
             if kind == "header":
                 self._text(surf, label, 60, y + 5, 16, ACCENT, True)
-                lw = self.font(16, True).render(
-                    label, True, ACCENT).get_width()
-                pygame.draw.line(surf, (150, 200, 228),
-                                 (72 + lw, y + 15), (800, y + 15), 2)
+                img = self.font(16, True).render(label, True, ACCENT)
+                lw = img.get_width()
+                if isinstance(surf, ScaledSurf):
+                    # rule anchored in device px to the label's
+                    # rendered width + gap, like _text alignment
+                    k = surf.k
+                    raw_w = img.surf.get_width() \
+                        if isinstance(img, ScaledImg) else lw
+                    ly = round((y + 5) * k) + round(10 * k)
+                    pygame.draw.line(
+                        surf.canvas, (150, 200, 228),
+                        (round(60 * k) + raw_w + round(12 * k), ly),
+                        (round(800 * k), ly), max(1, round(2 * k)))
+                else:
+                    pygame.draw.line(surf, (150, 200, 228),
+                                     (72 + lw, y + 15),
+                                     (800, y + 15), 2)
             else:
                 sel = i == app.settings_cursor
                 rect = pygame.Rect(52, y - 2, 760, row_h)
                 if sel:
                     self._card(surf, rect, (226, 248, 238), CANDY_MINT,
                                radius=10)
-                self._text(surf, label, 72, y + 2, 19,
+                lx, ly = self._anchor_pos(surf, rect.x, rect.y,
+                                          20, 4)
+                self._text(surf, label, lx, ly, 19,
                            TEXT if sel else DIM, sel)
                 if kind == "bind":
                     name = app.settings["keys"].get(target, "")
@@ -74,7 +89,9 @@ class SettingsDraw:
                     value = f"{app.settings[target]}%"
                 else:
                     value = "ON" if app.settings[target] else "OFF"
-                self._text(surf, value, 790, y + 2, 19, (10, 112, 70),
+                vx, vy = self._anchor_pos(surf, rect.right, rect.y,
+                                          -22, 4)
+                self._text(surf, value, vx, vy, 19, (10, 112, 70),
                            sel, max_w=250, align="right")
                 app.click_regions.append((rect, "settings_row", i))
             y += row_h

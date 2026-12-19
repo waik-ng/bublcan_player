@@ -1,7 +1,7 @@
 """App state machine, main loop and entry point."""
 from __future__ import annotations
 import argparse, bisect, copy, math, os, queue, random, sys
-import threading, time, warnings
+import threading, time, warnings, webbrowser
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 import numpy as np
 import pygame
@@ -207,10 +207,17 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
         self._preload_at = time.perf_counter() + 0.25
 
     def refresh_last_replay(self):
-        self.last_replay = library.load_last_replay()
+        # memory wins over disk: during runtime the file is
+        # stale by design (written only on exit), so never let
+        # a disk re-read clobber a fresher in-memory replay
+        if self.game.last_replay_data is not None:
+            self.last_replay = self.game.last_replay_data
+        elif not self.last_replay:
+            self.last_replay = library.load_last_replay()
 
     def start_replay(self):
-        replay = self.last_replay or library.load_last_replay()
+        replay = (self.game.last_replay_data or self.last_replay
+                  or library.load_last_replay())
         self.last_replay = replay
         if not replay:
             self.say("No replay yet - play a song first")
@@ -256,6 +263,10 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
                 self.game.last_replay_data or self.last_replay)),
         ]
         dirty = self.dirty_stores | self.game.dirty_stores
+        if self.game.last_replay_data or self.last_replay:
+            # belt and braces: a replay in memory must reach
+            # disk on exit even if its dirty flag was lost
+            dirty.add("replay")
         for name, write in jobs:
             if name not in dirty:
                 continue
@@ -307,6 +318,7 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
         # from the game instead of re-reading the stale file
         if self.game.last_replay_data is not None:
             self.last_replay = self.game.last_replay_data
+            self.dirty_stores.add("replay")
         else:
             self.refresh_last_replay()
         if result.get("replay"):
@@ -516,6 +528,25 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
             if getattr(self, "_esc_latched", False):
                 return True
             self._esc_latched = True
+        # Same latch for Space: it is a toggle/confirm almost
+        # everywhere (learning preview play/pause, menu/select/
+        # detail confirm, settings toggle), so key repeat or
+        # queued KEYDOWNs from one physical press must act once
+        # -- otherwise preview starts then immediately stops, or
+        # confirm cascades menu -> select -> detail -> play.
+        # Track the physical down state even where repeats are
+        # legitimate (search typing, rebinding capture) so a
+        # press that started there cannot fire on leaving it.
+        # During play Space is a lane key; swallowing repeats is
+        # correct there too (the lane is already held).
+        if key == pygame.K_SPACE:
+            already_down = getattr(self, "_space_latched", False)
+            self._space_latched = True
+            typing = (self.screen == "select"
+                      and self.focus == "search")
+            if already_down and not typing \
+                    and self.rebinding is None:
+                return True
         if self.rebinding is not None:
             return self._handle_rebind(event)
         # Shift+quit-key does nothing (open-file shortcut removed);
@@ -602,7 +633,10 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
         return True
 
     def _click(self, action, data):
-        if action == "menu":
+        if action == "version_link":
+            webbrowser.open(
+                "https://github.com/waik-ng/bublcan_player")
+        elif action == "menu":
             self.menu_cursor = data
             return self._key_menu(pygame.K_RETURN)
         if action == "folder":
@@ -818,6 +852,11 @@ def main(argv=None):
             elif event.type == pygame.WINDOWFOCUSGAINED:
                 if not search_focused:
                     _disable_ime()
+            elif event.type == pygame.WINDOWFOCUSLOST:
+                # KEYUP may never arrive; don't leave Esc/Space
+                # latched (dead) when focus returns
+                app._esc_latched = False
+                app._space_latched = False
             elif event.type == pygame.KEYUP:
                 app.handle_key_up(event)
                 if event.key in LANE_KEYS:

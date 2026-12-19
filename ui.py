@@ -278,9 +278,20 @@ def _scaled_draw(k):
             elif name in ("polygon", "lines", "aalines"):
                 idx = 0 if name == "polygon" else 1
                 a[idx] = [pt(p) for p in a[idx]]
-            if a and isinstance(a[-1], (int, float)) and \
-                    name not in ("arc",):
-                a[-1] = max(1, round(a[-1] * k)) if a[-1] else 0
+            # scale the width argument only, by position: the
+            # old "scale the last numeric arg" rule double-scaled
+            # a filled circle's radius (its last arg when no
+            # width is given), so AC-badge / playhead-marker /
+            # ghost / particle circles grew by k**2 instead of
+            # k, and never scaled an arc's width at all.
+            # aaline(s) last arg is a blend flag, not a width.
+            width_idx = {"rect": 1, "ellipse": 1, "polygon": 1,
+                         "circle": 2, "line": 2, "lines": 2,
+                         "arc": 3}.get(name)
+            if width_idx is not None and len(a) > width_idx and \
+                    isinstance(a[width_idx], (int, float)):
+                a[width_idx] = max(1, round(a[width_idx] * k)) \
+                    if a[width_idx] else 0
             return fn(surf.canvas, color, *a, **kw)
         return f
     @contextlib.contextmanager
@@ -499,24 +510,359 @@ class RendererBase:
             text = text[:-1]
         return text + "…" if text else "…"
 
+    def _outlined_sprite(self, text, size, bold, color, outline):
+        """Text + outline as one cached sprite at device scale.
+        Blitting the outline copies at logical (x+dx, y+dy) let
+        ScaledSurf round each copy separately, so outline
+        thickness varied by a device pixel (and could vanish on
+        one side at k<1) as the grade tile slid; as a single
+        image the outline geometry is fixed. Returns
+        (sprite, logical_width, pad_device_px)."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_outlined_sprite_cache", None)
+        if cache is None:
+            cache = self._outlined_sprite_cache = {}
+        key = (text, size, bold, color, outline, round(k, 3))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        img = self.font(size, bold).render(text, True, color)
+        oimg = self.font(size, bold).render(text, True, outline)
+        raw = img.surf if isinstance(img, ScaledImg) else img
+        oraw = oimg.surf if isinstance(oimg, ScaledImg) else oimg
+        r = max(1, round(size / 54))
+        pad = max(1, round(r * k))
+        comp = pygame.Surface(
+            (raw.get_width() + pad * 2, raw.get_height() + pad * 2),
+            pygame.SRCALPHA)
+        for dx in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                if dx or dy:
+                    comp.blit(oraw, (pad + round(dx * pad / r),
+                                     pad + round(dy * pad / r)))
+        comp.blit(raw, (pad, pad))
+        if len(cache) > 64:
+            cache.clear()
+        hit = cache[key] = (comp, img.get_width(), pad)
+        return hit
+
+    @staticmethod
+    def _anchor_pos(surf, x, y, dx, dy):
+        """Logical pos for a point offset (dx, dy) from (x, y),
+        anchored in device px: blitting at logical (x+dx,
+        y+dy) let ScaledSurf round the offset separately, so
+        a widget's internal text pad varied by a device px as
+        the widget moved. Identical at k=1."""
+        if isinstance(surf, ScaledSurf):
+            k = surf.k
+            return ((round(x * k) + round(dx * k)) / k,
+                    (round(y * k) + round(dy * k)) / k)
+        return (x + dx, y + dy)
+
     def _text(self, surf, text, x, y, size=20, color=TEXT, bold=False,
               max_w=None, align="left", outline=None):
         if max_w:
             text = self._fit(text, size, bold, max_w)
+        # center/right alignment is anchored in device px
+        # (anchor device x minus the rendered device width):
+        # subtracting the logical width first let ScaledSurf
+        # round separately, so the text's offset from its
+        # anchor varied by a device px as the label changed.
+        if outline is not None:
+            comp, width, pad = self._outlined_sprite(
+                text, size, bold, color, outline)
+            k = getattr(self, "ui_scale", 1.0)
+            if isinstance(surf, ScaledSurf):
+                raw_w = comp.get_width() - pad * 2
+                dev_x = round(x * k)
+                if align == "center":
+                    dev_x -= raw_w // 2
+                elif align == "right":
+                    dev_x -= raw_w
+                surf.blit(ScaledImg(comp, k),
+                          ((dev_x - pad) / k,
+                           (round(y * k) - pad) / k))
+            else:
+                if align == "center":
+                    x -= width // 2
+                elif align == "right":
+                    x -= width
+                surf.blit(comp, (x - pad, y - pad))
+            return width
         img = self.font(size, bold).render(text, True, color)
+        if isinstance(surf, ScaledSurf) and align != "left":
+            raw = img.surf if isinstance(img, ScaledImg) else img
+            dev_x = round(x * surf.k)
+            if align == "center":
+                dev_x -= raw.get_width() // 2
+            elif align == "right":
+                dev_x -= raw.get_width()
+            surf.blit(img, (dev_x / surf.k, y))
+            return img.get_width()
         if align == "center":
             x -= img.get_width() // 2
         elif align == "right":
             x -= img.get_width()
-        if outline is not None:
-            oimg = self.font(size, bold).render(text, True, outline)
-            r = max(1, round(size / 54))
-            for dx in range(-r, r + 1):
-                for dy in range(-r, r + 1):
-                    if dx or dy:
-                        surf.blit(oimg, (x + dx, y + dy))
         surf.blit(img, (x, y))
         return img.get_width()
+
+    def _cap_metrics(self, size, bold):
+        """(cap_top, cap_height) of rendered text at this size,
+        measured from an 'H' so icons can center on the cap
+        height whatever font the platform picked."""
+        cache = getattr(self, "_cap_cache", None)
+        if cache is None:
+            cache = self._cap_cache = {}
+        key = (size, bold, getattr(self, "ui_scale", 1.0))
+        if key not in cache:
+            img = self.font(size, bold).render("H", True, TEXT)
+            raw = img.surf if isinstance(img, ScaledImg) else img
+            bb = raw.get_bounding_rect()
+            k = img.scale if isinstance(img, ScaledImg) else 1.0
+            cache[key] = (bb.y / k, bb.height / k)
+        return cache[key]
+
+    def _icon_text_width(self, icon, text, size, bold=False):
+        _top, cap_h = self._cap_metrics(size, bold)
+        icon_w = round(cap_h * (0.85 if icon == "play" else 0.78))
+        gap = round(size * 0.45)
+        return (icon_w + gap + self.font(size, bold)
+                .render(text, True, TEXT).get_width())
+
+    def _icon_sprite(self, icon, size, bold, color, cap_h):
+        """Play/pause icon as one cached sprite rendered at
+        device scale (like text via ScaledImg). Drawing the two
+        pause bars as separate rects let ScaledSurf scale/round
+        each bar independently, so their spacing jumped by a
+        device pixel as x moved; as a single image the internal
+        geometry is fixed and only the whole icon shifts."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_icon_cache", None)
+        if cache is None:
+            cache = self._icon_cache = {}
+        key = (icon, size, bold, color, round(k, 3))
+        img = cache.get(key)
+        if img is None:
+            icon_w = round(cap_h * (0.85 if icon == "play"
+                                    else 0.78))
+            hh = round(cap_h * 0.46)
+            w = max(2, round(icon_w * k))
+            h = max(2, round(hh * 2 * k))
+            spr = pygame.Surface((w, h), pygame.SRCALPHA)
+            if icon == "play":
+                pygame.draw.polygon(spr, color, [
+                    (0, 0), (0, h - 1), (w - 1, h // 2)])
+            else:
+                bar_w = max(2, round(cap_h * 0.28 * k))
+                r = round(k)
+                for bx in (0, w - bar_w):
+                    pygame.draw.rect(spr, color,
+                                     (bx, 0, bar_w, h),
+                                     border_radius=r)
+            if len(cache) > 64:
+                cache.clear()
+            img = cache[key] = ScaledImg(spr, k)
+        return img
+
+    def _icon_text_sprite(self, icon, text, size, bold, color):
+        """Play/pause icon + label as one cached sprite at
+        device scale. The icon alone was already a sprite, but
+        blitting icon and label separately let ScaledSurf round
+        each position independently, so the icon-to-label gap
+        varied by 1-2 device px as the (centered) label moved
+        or changed width. Returns (sprite, logical_total_width,
+        text_top_offset_device_px)."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_icon_text_cache", None)
+        if cache is None:
+            cache = self._icon_text_cache = {}
+        key = (icon, text, size, bold, color, round(k, 3))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        cap_top, cap_h = self._cap_metrics(size, bold)
+        icon_w = round(cap_h * (0.85 if icon == "play" else 0.78))
+        gap = round(size * 0.45)
+        img = self.font(size, bold).render(text, True, color)
+        raw = img.surf if isinstance(img, ScaledImg) else img
+        total = icon_w + gap + img.get_width()
+        icon_img = self._icon_sprite(icon, size, bold, color, cap_h)
+        icon_raw = icon_img.surf
+        text_left = round((icon_w + gap) * k)
+        # icon centered on the text cap height, in device px
+        icon_top = round((cap_top + cap_h / 2) * k) \
+            - icon_raw.get_height() // 2
+        top = min(0, icon_top)
+        comp = pygame.Surface(
+            (text_left + raw.get_width(),
+             max(raw.get_height(), icon_top + icon_raw.get_height())
+             - top),
+            pygame.SRCALPHA)
+        comp.blit(icon_raw, (0, icon_top - top))
+        comp.blit(raw, (text_left, -top))
+        if len(cache) > 64:
+            cache.clear()
+        hit = cache[key] = (comp, total, -top)
+        return hit
+
+    def _icon_text(self, surf, icon, text, x, y, size=20,
+                   color=TEXT, bold=False, align="center"):
+        """Play/pause icon + label. The icon is drawn as vector
+        shapes centered on the text cap height: the ▶/❚❚ glyphs
+        come from a fallback font whose line metrics differ from
+        the label font, so as text they sat visibly low."""
+        comp, total, top_off = self._icon_text_sprite(
+            icon, text, size, bold, color)
+        k = getattr(self, "ui_scale", 1.0)
+        if isinstance(surf, ScaledSurf):
+            # center/right anchored in device px, like _text
+            dev_x = round(x * k)
+            if align == "center":
+                dev_x -= comp.get_width() // 2
+            elif align == "right":
+                dev_x -= comp.get_width()
+            surf.blit(ScaledImg(comp, k),
+                      (dev_x / k, y - top_off / k))
+        else:
+            if align == "center":
+                x -= total / 2
+            elif align == "right":
+                x -= total
+            surf.blit(comp, (round(x), y - top_off))
+        return total
+
+    def _icon_pill_sprite(self, icon, text, size, bold, color,
+                          fill, radius, w, h, text_dy):
+        """Pill button/chip + icon label as one cached sprite
+        at device scale: drawing the pill rect and the centered
+        label separately let their relative pads vary by 1-2
+        device px as the pill moved (learning preview button
+        tracks the playhead) or its label width changed."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_icon_pill_cache", None)
+        if cache is None:
+            cache = self._icon_pill_cache = {}
+        key = (icon, text, size, bold, color, fill, radius, w, h,
+               text_dy, round(k, 3))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        comp, _total, top_off = self._icon_text_sprite(
+            icon, text, size, bold, color)
+        dw, dh = max(2, round(w * k)), max(2, round(h * k))
+        spr = pygame.Surface((dw, dh), pygame.SRCALPHA)
+        pygame.draw.rect(spr, fill, (0, 0, dw, dh),
+                         border_radius=round(radius * k))
+        spr.blit(comp, ((dw - comp.get_width()) // 2,
+                        round(text_dy * k) - top_off))
+        if len(cache) > 64:
+            cache.clear()
+        hit = cache[key] = spr
+        return hit
+
+    def _draw_icon_pill(self, surf, rect, fill, radius, icon, text,
+                        size, color, bold, text_dy):
+        spr = self._icon_pill_sprite(
+            icon, text, size, bold, color, fill, radius,
+            rect.width, rect.height, text_dy)
+        k = getattr(self, "ui_scale", 1.0)
+        if isinstance(surf, ScaledSurf):
+            surf.blit(ScaledImg(spr, k), rect.topleft)
+        else:
+            surf.blit(spr, rect.topleft)
+
+    def _draw_text_pill(self, surf, rect, fill, radius, text,
+                        size, color, bold, pad_x, pad_y):
+        """Pill + text as one cached sprite at device scale
+        (message pill: x depends on message width, and the
+        text pad varied by a device px with it)."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_text_pill_cache", None)
+        if cache is None:
+            cache = self._text_pill_cache = {}
+        key = (text, size, bold, color, fill, radius,
+               rect.width, rect.height, pad_x, pad_y, round(k, 3))
+        spr = cache.get(key)
+        if spr is None:
+            img = self.font(size, bold).render(text, True, color)
+            raw = img.surf if isinstance(img, ScaledImg) else img
+            dw = raw.get_width() + round(pad_x * k) * 2
+            dh = max(2, round(rect.height * k))
+            spr = pygame.Surface((dw, dh), pygame.SRCALPHA)
+            pygame.draw.rect(spr, fill, (0, 0, dw, dh),
+                             border_radius=round(radius * k))
+            spr.blit(raw, (round(pad_x * k), round(pad_y * k)))
+            if len(cache) > 64:
+                cache.clear()
+            cache[key] = spr
+        if isinstance(surf, ScaledSurf):
+            surf.blit(ScaledImg(spr, k), rect.topleft)
+        else:
+            surf.blit(spr, rect.topleft)
+
+    def _slider_handle_sprite(self, kind, active=False):
+        """Learning trim-slider handle (anchor/playhead) as one
+        cached sprite rendered at device scale, like the
+        play/pause icon. Drawing the handle body, outline and
+        grip lines as separate rects/lines let ScaledSurf
+        scale/round each piece independently, so grip spacing
+        and outline thickness jumped by a device pixel as the
+        handle moved; as a single image the internal geometry
+        is fixed and only the whole handle shifts."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_slider_handle_cache", None)
+        if cache is None:
+            cache = self._slider_handle_cache = {}
+        key = (kind, active, round(k, 3))
+        img = cache.get(key)
+        if img is None:
+            if kind == "anchor":
+                lw, lh, radius = 22, 30, 9
+                edge = (10, 150, 140) if active else (120, 170, 165)
+                edge_w = 3 if active else 2
+                grips, grip_half = (-4, 0, 4), 7
+                grip_color = (10, 150, 140)
+            else:  # playhead
+                lw, lh, radius = 20, 32, 8
+                edge = (90, 100, 115)
+                edge_w = 2
+                grips, grip_half = (-3, 3), 8
+                grip_color = (90, 100, 115)
+            w = max(2, round(lw * k))
+            h = max(2, round(lh * k))
+            spr = pygame.Surface((w, h), pygame.SRCALPHA)
+            pygame.draw.rect(spr, (255, 255, 255), (0, 0, w, h),
+                             border_radius=round(radius * k))
+            pygame.draw.rect(spr, edge, (0, 0, w, h),
+                             max(1, round(edge_w * k)),
+                             border_radius=round(radius * k))
+            grip_w = max(1, round(2 * k))
+            cy = h / 2
+            for dx in grips:
+                gx = round(w / 2 + dx * k - grip_w / 2)
+                pygame.draw.rect(
+                    spr, grip_color,
+                    (gx, round(cy - grip_half * k), grip_w,
+                     max(1, round(grip_half * 2 * k))))
+            if len(cache) > 32:
+                cache.clear()
+            img = cache[key] = ScaledImg(spr, k)
+        return img
+
+    def _draw_slider_handle(self, surf, kind, cx, cy, active=False):
+        img = self._slider_handle_sprite(kind, active)
+        lw, lh = (22, 30) if kind == "anchor" else (20, 32)
+        if isinstance(surf, ScaledSurf):
+            # blit anchored by device center, so the handle's
+            # center stays on the slider position as it moves
+            k = surf.k
+            surf.blit(img, ((round(cx * k)
+                             - img.surf.get_width() // 2) / k,
+                            (round(cy * k)
+                             - img.surf.get_height() // 2) / k))
+        else:
+            surf.blit(img.surf,
+                      (round(cx - lw / 2), round(cy - lh / 2)))
 
     def _glass_variant(self, fill, alpha):
         """Blurred app background pre-tinted with a translucent
@@ -648,26 +994,72 @@ class RendererBase:
 
     def _card(self, surf, rect, fill=PANEL, border=PANEL_BORDER,
               radius=14, alpha=None):
+        # Shadow / border / highlight are anchored to the
+        # card's device rect, not scaled as independent logical
+        # rects/lines: through ScaledSurf each rounded
+        # separately, so shadow protrusion and the highlight's
+        # offset from the top edge varied by 1-2 device px as
+        # a card moved (sliding folder rows, chips whose x
+        # depends on preceding label widths). The frosted
+        # glass crop itself is position-dependent background,
+        # so the card cannot be one sprite without changing
+        # its look; anchoring keeps every internal offset
+        # fixed in device px instead. Identical at k=1.
+        scaled = isinstance(surf, ScaledSurf)
+        if scaled:
+            k = surf.k
+            dx, dy = round(rect.x * k), round(rect.y * k)
+            dw, dh = round(rect.width * k), round(rect.height * k)
+            dev = pygame.Rect(dx, dy, dw, dh)
+            dev_radius = round(radius * k)
+            dev_width = max(1, round(k))
         if self.frosted and self._glass_blur is not None:
             if alpha is None:
                 alpha = 138 if fill == PANEL else 158
             alpha = int(round(alpha * self.frosted_scale))
-            surf.blit(self._glass_shadow(rect.width, rect.height,
-                                         radius),
-                      (rect.x + 3, rect.y + 5))
+            if scaled:
+                surf.blit(self._glass_shadow(rect.width,
+                                             rect.height, radius),
+                          ((dx + round(3 * k)) / k,
+                           (dy + round(5 * k)) / k))
+            else:
+                surf.blit(self._glass_shadow(rect.width,
+                                             rect.height, radius),
+                          (rect.x + 3, rect.y + 5))
             if self._blit_glass(surf, rect, fill, alpha,
                                 self._rounded_mask(rect.width,
                                                    rect.height,
                                                    radius)):
                 # pale border + top highlight for the glass edge
                 edge = tuple(int(c + (255 - c) * 0.45) for c in border)
-                pygame.draw.rect(surf, edge, rect, 1,
-                                 border_radius=radius)
-                pygame.draw.line(
-                    surf, (255, 255, 255),
-                    (rect.x + radius, rect.y + 1),
-                    (rect.right - radius - 1, rect.y + 1), 1)
+                if scaled:
+                    pygame.draw.rect(surf.canvas, edge, dev,
+                                     dev_width,
+                                     border_radius=dev_radius)
+                    hy = dy + dev_width
+                    pygame.draw.line(
+                        surf.canvas, (255, 255, 255),
+                        (dx + dev_radius, hy),
+                        (dx + dw - round((radius + 1) * k), hy),
+                        dev_width)
+                else:
+                    pygame.draw.rect(surf, edge, rect, 1,
+                                     border_radius=radius)
+                    pygame.draw.line(
+                        surf, (255, 255, 255),
+                        (rect.x + radius, rect.y + 1),
+                        (rect.right - radius - 1, rect.y + 1), 1)
                 return
+        if scaled:
+            pygame.draw.rect(
+                surf.canvas, PANEL_SHADOW,
+                (dx + round(3 * k), dy + round(4 * k), dw, dh),
+                border_radius=dev_radius)
+            pygame.draw.rect(surf.canvas, fill, dev,
+                             border_radius=dev_radius)
+            pygame.draw.rect(surf.canvas, border, dev, dev_width,
+                             border_radius=dev_radius)
+            return
         shadow = rect.move(3, 4)
         pygame.draw.rect(surf, PANEL_SHADOW, shadow,
                          border_radius=radius)
@@ -675,18 +1067,47 @@ class RendererBase:
         pygame.draw.rect(surf, border, rect, 1, border_radius=radius)
 
     def _lv_chip(self, surf, level, x, y, size=20):
-        """Cute rounded Lv chip; returns chip width."""
-        label = f"Lv {level}"
-        img = self.font(size, True).render(label, True, (62, 42, 72))
-        rect = pygame.Rect(x, y, img.get_width() + 22, size + 12)
-        pygame.draw.rect(surf, PANEL_SHADOW, rect.move(2, 3),
-                         border_radius=rect.height // 2)
-        pygame.draw.rect(surf, library.lv_color(level), rect,
-                         border_radius=rect.height // 2)
-        pygame.draw.rect(surf, (255, 255, 255), rect, 2,
-                         border_radius=rect.height // 2)
-        surf.blit(img, (x + 11, y + 5))
-        return rect.width
+        """Cute rounded Lv chip; returns chip width. Rendered
+        as one cached sprite at device scale (shadow, fill,
+        border and label together): drawn as separate rects +
+        text, the right pad varied by a device pixel across
+        levels at some scales as the label width changed."""
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_lv_chip_cache", None)
+        if cache is None:
+            cache = self._lv_chip_cache = {}
+        key = (level, size, round(k, 3))
+        hit = cache.get(key)
+        if hit is None:
+            label = f"Lv {level}"
+            img = self.font(size, True).render(
+                label, True, (62, 42, 72))
+            raw = img.surf if isinstance(img, ScaledImg) else img
+            logical_w = img.get_width() + 22
+            pad_x = round(11 * k)
+            dw = raw.get_width() + pad_x * 2
+            dh = round((size + 12) * k)
+            sh_x, sh_y = round(2 * k), round(3 * k)
+            spr = pygame.Surface((dw + sh_x, dh + sh_y),
+                                 pygame.SRCALPHA)
+            pygame.draw.rect(spr, PANEL_SHADOW,
+                             (sh_x, sh_y, dw, dh),
+                             border_radius=dh // 2)
+            pygame.draw.rect(spr, library.lv_color(level),
+                             (0, 0, dw, dh), border_radius=dh // 2)
+            pygame.draw.rect(spr, (255, 255, 255), (0, 0, dw, dh),
+                             max(1, round(2 * k)),
+                             border_radius=dh // 2)
+            spr.blit(raw, (pad_x, round(5 * k)))
+            if len(cache) > 64:
+                cache.clear()
+            hit = cache[key] = (spr, logical_w)
+        spr, logical_w = hit
+        if isinstance(surf, ScaledSurf):
+            surf.blit(ScaledImg(spr, k), (x, y))
+        else:
+            surf.blit(spr, (x, y))
+        return logical_w
 
     @staticmethod
     def _edge_coverage(xs, edge_x, slope):
@@ -1068,9 +1489,24 @@ class RendererBase:
             bottom = rh
         if bottom <= top:
             return
-        pygame.draw.polygon(surf, PANEL_SHADOW, [
-            (x + skew + 4, y + 5), (x + rw + 4, y + 5),
-            (x + rw - skew + 4, y + rh + 5), (x + 4, y + rh + 5)])
+        if isinstance(surf, ScaledSurf):
+            # shadow polygon anchored to the tile's device
+            # rect: scaled as independent logical points, its
+            # protrusion past the tile varied by a device px
+            # as the tile slid. Identical at k=1.
+            k = surf.k
+            dx, dy = round(x * k), round(y * k)
+            dw, dh = round(rw * k), round(rh * k)
+            pygame.draw.polygon(surf.canvas, PANEL_SHADOW, [
+                (dx + round((skew + 4) * k), dy + round(5 * k)),
+                (dx + dw + round(4 * k), dy + round(5 * k)),
+                (dx + dw + round((4 - skew) * k),
+                 dy + dh + round(5 * k)),
+                (dx + round(4 * k), dy + dh + round(5 * k))])
+        else:
+            pygame.draw.polygon(surf, PANEL_SHADOW, [
+                (x + skew + 4, y + 5), (x + rw + 4, y + 5),
+                (x + rw - skew + 4, y + rh + 5), (x + 4, y + rh + 5)])
         area = pygame.Rect(0, top, rw, bottom - top)
         if self.frosted and self._glass_blur is not None:
             mask = self._skew_panel(rw, rh, skew, (255, 255, 255),
@@ -1237,7 +1673,21 @@ class RendererBase:
                 static.blit(self._background(*dst.get_size()), (0, 0))
                 static.blit(canvas, (x, y))
                 self._static_frame, self._static_key = static, key
-            dst.blit(self._static_frame, (0, 0))
+            # only the strips outside the content rect need the
+            # static frame; the content area is overdrawn by the
+            # canvas blit below (full-window blit saved per frame)
+            dw, dh = dst.get_size()
+            if y > 0:
+                dst.blit(self._static_frame, (0, 0),
+                         (0, 0, dw, y))
+            if y + h < dh:
+                dst.blit(self._static_frame, (0, y + h),
+                         (0, y + h, dw, dh - y - h))
+            if x > 0:
+                dst.blit(self._static_frame, (0, y), (0, y, x, h))
+            if x + w < dw:
+                dst.blit(self._static_frame, (x + w, y),
+                         (x + w, y, dw - x - w, h))
             canvas.blit(self._static_frame, (-x, -y))
             self._dynamic_only = True
             with _scaled_draw(k):
@@ -1370,7 +1820,20 @@ class RendererBase:
     @staticmethod
     def _row_focus_frame(surf, rect):
         """Red frame around the specific selected folder/song row,
-        following its animated position during scroll."""
+        following its animated position during scroll. Anchored
+        to the row's device rect: as an independent logical
+        rect, the frame-to-row gap varied by a device px as
+        the row slid."""
+        if isinstance(surf, ScaledSurf):
+            k = surf.k
+            gap = round(4 * k)
+            pygame.draw.rect(
+                surf.canvas, FOCUS_FRAME,
+                (round(rect.x * k) - gap, round(rect.y * k) - gap,
+                 round(rect.width * k) + gap * 2,
+                 round(rect.height * k) + gap * 2),
+                max(1, round(3 * k)), border_radius=round(12 * k))
+            return
         pygame.draw.rect(surf, FOCUS_FRAME, rect.inflate(4, 4), 3,
                          border_radius=12)
 
@@ -1423,7 +1886,16 @@ class RendererBase:
             if len(self._skew_frame_cache) > 32:
                 self._skew_frame_cache.clear()
             self._skew_frame_cache[key] = img
-        surf.blit(img, (rect.x - 4, rect.y - 4))
+        if isinstance(surf, ScaledSurf):
+            # blit anchored to the tile's device position, so
+            # the frame-to-tile offset is fixed as the tile
+            # slides (independent logical blit positions
+            # rounded separately and the offset varied by 1px)
+            k = surf.k
+            surf.blit(img, ((round(rect.x * k) - round(4 * k)) / k,
+                            (round(rect.y * k) - round(4 * k)) / k))
+        else:
+            surf.blit(img, (rect.x - 4, rect.y - 4))
 
     def _search_caret_x(self, text_x, app):
         """Caret x for the search box: exactly where the next
@@ -1481,12 +1953,43 @@ class RendererBase:
         r = max(3, round(rank_size * 0.15))
         cx = round(grade_cx + rank_size * 0.27)
         cy = round(grade_top + rank_size * 0.39)
-        pygame.draw.circle(surf, (255, 255, 255), (cx, cy), r + 2)
-        pygame.draw.circle(surf, (255, 59, 48), (cx, cy), r)
-        if r >= 8:
-            self._text(surf, "AC", cx, cy - r * 0.68,
-                       max(9, int(r * 0.9)),
-                       (255, 255, 255), True, align="center")
+        # one cached sprite at device scale (white ring, red
+        # disc and AC label together): as separate circles +
+        # text through ScaledSurf, the ring thickness varied
+        # by a device pixel as the select tile slid at some
+        # scales and the ring vanished entirely at k=0.5
+        # (filled-circle radius was also double-scaled by
+        # _scaled_draw, fixed there).
+        k = getattr(self, "ui_scale", 1.0)
+        cache = getattr(self, "_ac_badge_cache", None)
+        if cache is None:
+            cache = self._ac_badge_cache = {}
+        key = (rank_size, round(k, 3))
+        spr = cache.get(key)
+        if spr is None:
+            red_r = max(1, round(r * k))
+            white_r = max(red_r + 1, round((r + 2) * k))
+            d = white_r * 2
+            spr = pygame.Surface((d, d), pygame.SRCALPHA)
+            pygame.draw.circle(spr, (255, 255, 255),
+                               (d / 2, d / 2), white_r)
+            pygame.draw.circle(spr, (255, 59, 48),
+                               (d / 2, d / 2), red_r)
+            if r >= 8:
+                img = self.font(max(9, int(r * 0.9)), True).render(
+                    "AC", True, (255, 255, 255))
+                raw = img.surf if isinstance(img, ScaledImg) else img
+                spr.blit(raw, ((d - raw.get_width()) // 2,
+                               round((r + 2 - r * 0.68) * k)))
+            if len(cache) > 32:
+                cache.clear()
+            cache[key] = spr
+        if isinstance(surf, ScaledSurf):
+            surf.blit(ScaledImg(spr, k),
+                      ((round(cx * k) - spr.get_width() // 2) / k,
+                       (round(cy * k) - spr.get_height() // 2) / k))
+        else:
+            surf.blit(spr, (cx - (r + 2), cy - (r + 2)))
 
     def _draw_loading(self, surf, app):
         w, h = surf.get_size()
@@ -1508,12 +2011,18 @@ class RendererBase:
         pygame.draw.rect(surf, CANDY_CYAN, (bx, by, fill, 18),
                          border_radius=9)
         if fill > 40:
-            sheen = bx + int((time.perf_counter() * 240)
-                             % fill)
-            pygame.draw.rect(surf, (255, 255, 255),
-                             (sheen, by + 3,
-                              min(36, bx + fill - sheen), 5),
-                             border_radius=3)
+            # constant-speed sweep across the whole bar, clipped
+            # to the filled part: modulo-fill made the sheen jump
+            # whenever progress updated
+            sweep = (time.perf_counter() * 300) % (bw + 72) - 36
+            sx = bx + sweep
+            x0 = max(bx, sx)
+            x1 = min(bx + fill, sx + 36)
+            if x1 - x0 >= 4:
+                pygame.draw.rect(surf, (255, 255, 255),
+                                 (round(x0), by + 3,
+                                  round(x1 - x0), 5),
+                                 border_radius=3)
         self._text(surf, f"{stage} · {int(frac * 100)}%",
                    w // 2, by + 30, 18, DIM, align="center")
         self._text(surf, "Esc cancels", w // 2, by + 62, 16, DIM,

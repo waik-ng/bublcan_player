@@ -1230,6 +1230,68 @@ with tempfile.TemporaryDirectory() as d:
         assert app.screen == "menu"        # next distinct press
         app.handle_key_up(pygame.event.Event(
             pygame.KEYUP, key=pygame.K_ESCAPE))
+        # Space latch: one physical press = one toggle/confirm.
+        # Learning preview: repeat/queued Space (no KEYUP between)
+        # must not start then immediately stop the preview.
+        space = pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_SPACE, mod=0, unicode=" ")
+        space_up = pygame.event.Event(
+            pygame.KEYUP, key=pygame.K_SPACE)
+        app.screen = "game"
+        app.game.mode = "learning"
+        toggles = []
+        _orig_toggle = app.game.toggle_learn_preview
+        app.game.toggle_learn_preview = lambda: toggles.append(1)
+        for _ in range(5):
+            assert app.handle_key(space) is True
+        assert len(toggles) == 1, toggles
+        app.handle_key_up(space_up)
+        assert app.handle_key(space) is True
+        assert len(toggles) == 2, toggles   # distinct press toggles
+        app.handle_key_up(space_up)
+        app.game.toggle_learn_preview = _orig_toggle
+        # confirm cascade: held Space menu -> select only, never
+        # select -> detail -> play from the same press
+        app.screen = "menu"
+        app.menu_cursor = 0
+        for _ in range(5):
+            assert app.handle_key(space) is True
+        assert app.screen == "select", app.screen
+        app.handle_key_up(space_up)
+        # search typing is exempt: held Space inserts spaces,
+        # but leaving search while still held must not confirm
+        app.focus = "search"
+        app.search = ""
+        app.search_caret = 0
+        app.search_anchor = None
+        for _ in range(3):
+            assert app.handle_key(space) is True
+        assert app.search == "   ", repr(app.search)
+        app.focus = "list"
+        assert app.handle_key(space) is True
+        assert app.screen == "select", app.screen
+        app.handle_key_up(space_up)
+        app.search = ""
+        app.search_caret = 0
+        # main-menu version label is a GitHub link: click region
+        # in logical coords (content scaling applies on top),
+        # click opens the repo in the browser
+        import app as _app_mod
+        app.screen = "menu"
+        renderer.draw_app(surf, app, 120, 240)
+        vrect = next(r for r, a, d in app.click_regions
+                     if a == "version_link")
+        opened = []
+        _orig_open = _app_mod.webbrowser.open
+        _app_mod.webbrowser.open = opened.append
+        try:
+            app.handle_click(vrect.center)
+            app.handle_click((5, 5))       # elsewhere: no-op
+        finally:
+            _app_mod.webbrowser.open = _orig_open
+        assert opened == [
+            "https://github.com/waik-ng/bublcan_player"], opened
+        assert app.screen == "menu"
         # favorites + recent
         app.screen = "select"
         app.refresh_entries()
@@ -2217,6 +2279,35 @@ try:
         _preview_panel, _lg.learn_geom["panel"])
     assert tuple(renderer._learning_panel_rect(1080, 720)) == \
         _preview_panel
+    # panel body is cached (practice fps): same cache object on
+    # redraw, rebuilt when the trim changes; learn_stats cached
+    _cache1 = renderer._learn_panel_cache
+    renderer.draw(_surf, _lg, 120, 120, _fake_app)
+    assert renderer._learn_panel_cache is _cache1
+    assert _lg.learn_stats() is _lg.learn_stats()
+    _lg.learn_trim = (61, 86)
+    renderer.draw(_surf, _lg, 120, 120, _fake_app)
+    assert renderer._learn_panel_cache is not _cache1
+    _lg.learn_trim = (60, 86)
+    # panel cache crop must not overshoot its canvas at any
+    # window size / content scale (rounding crash 2026-12-19:
+    # separately-rounded origin+size vs canvas, off by a pixel)
+    from ui import ScaledSurf as _SS, _scaled_draw as _sd, \
+        content_transform as _ct
+    for _size in ((1080, 1920), (1080, 720), (1920, 1080),
+                  (800, 600), (3840, 2160), (720, 1280),
+                  (1366, 768), (1024, 768)):
+        for _sc in (1.0, 0.9, 0.826, 0.75, 0.5, 0.909, 0.683):
+            _k = _ct(_size, _sc)[0]
+            _canvas = pygame.Surface(
+                (max(2, round(1080 * _k)),
+                 max(2, round(720 * _k))))
+            renderer._learn_panel_cache = None
+            renderer.ui_scale = _k
+            with _sd(_k):
+                renderer.draw(_SS(_canvas, _k), _lg, 120, 120)
+    renderer.ui_scale = 1.0
+    renderer._learn_panel_cache = None
     # learning geometry == normal gameplay geometry at 1080x720:
     # same lane geometry, same field rect, panel = side panel area
     assert renderer._learning_panel_rect(1080, 720) == \
@@ -2496,6 +2587,19 @@ assert _rg2.counts == _recorded_counts, \
 assert _rg2.last_replay_data is None   # replay never overwrites
 print("last-play replay ok", _recorded_counts)
 
+# accuracy < 60% formal run must NOT replace the last replay
+# (same gate as leaderboard/learning, user rule 2026-12-19)
+_rg3 = Game(ClockEngine(), has_audio=False)
+_rg3.load(_demo)
+_rg3.last_replay_data = _saved
+_rg3.engine.seek(_rg3.chart.duration / _rg3.speed + 1)
+_rg3.update()       # natural finish, everything missed
+assert _rg3.mode == "results" and _rg3.counts["MISS"] > 0
+assert _rg3.last_replay_data is _saved, \
+    "low-accuracy run overwrote last replay"
+assert "replay" not in _rg3.dirty_stores
+print("last-play replay accuracy gate ok")
+
 import practice as _practice
 # memory-only state: finish/settings changes write nothing;
 # exit flush (App.flush_all) writes every dirty store
@@ -2534,6 +2638,67 @@ with tempfile.TemporaryDirectory() as _d:
     assert _lib.load_last_replay()["title"] == "T"
     assert not _app2.dirty_stores and not _app2.game.dirty_stores
 print("memory-only state + exit flush ok")
+
+# regression: formal play -> watch the replay -> quit must
+# still flush the fresh replay (replay finish used to clear
+# the in-memory copy and re-read the stale/absent file)
+with tempfile.TemporaryDirectory() as _d:
+    _old_env = os.environ.get("VOS_LAST_REPLAY")
+    _rp = os.path.join(_d, "last_replay.json")
+    os.environ["VOS_LAST_REPLAY"] = _rp
+    try:
+        _st = _lib.load_settings(os.path.join(_d, "settings.json"))
+        _st["library_root"] = ""
+        _app3 = App(ClockEngine(), False, settings=_st,
+                    scores={"songs": {}, "favorites": [],
+                            "recent": []},
+                    index=_lib.LibraryIndex(
+                        os.path.join(_d, "index.json")))
+        _fresh = {"path": _demo, "title": "FreshReplay",
+                  "speed_pct": 100, "scroll": 1.0,
+                  "keysound": True, "offset_ms": 0,
+                  "judge_ms": [40, 80, 140],
+                  "inputs": [[0.1, 0, 1], [0.2, 0, 0]]}
+        # as finish_run + _record_finish leave it after a
+        # formal run (nothing on disk yet)
+        _app3.game.last_replay_data = _fresh
+        _app3.game.dirty_stores.add("replay")
+        _app3.last_replay = _fresh
+        assert not os.path.exists(_rp)
+        # watch the replay to the end
+        _app3.game.load(_demo)
+        _app3.game.start_replay_playback(_fresh)
+        _app3.game.engine.seek(_app3.game.chart.duration + 1)
+        _app3.game.update()
+        assert _app3.game.mode == "results"
+        assert _app3.game.last_replay_data is _fresh, \
+            "replay finish cleared the fresh replay"
+        assert _app3.last_replay is _fresh
+        # exit flush writes it; next launch reads it back
+        _orig_ss, _orig_sc = _lib.save_settings, _lib.save_scores
+        _lib.save_settings = lambda s, p=None: None
+        _lib.save_scores = lambda s, p=None: None
+        try:
+            _app3.flush_all()
+        finally:
+            _lib.save_settings, _lib.save_scores = \
+                _orig_ss, _orig_sc
+        assert os.path.exists(_rp), "last_replay.json not flushed"
+        _back = _lib.load_last_replay()
+        assert _back["title"] == "FreshReplay"
+        assert _back["inputs"] == [[0.1, 0, 1], [0.2, 0, 0]]
+        _app4 = App(ClockEngine(), False, settings=_st,
+                    scores={"songs": {}, "favorites": [],
+                            "recent": []},
+                    index=_lib.LibraryIndex(
+                        os.path.join(_d, "index2.json")))
+        assert _app4.last_replay["title"] == "FreshReplay"
+    finally:
+        if _old_env is None:
+            os.environ.pop("VOS_LAST_REPLAY", None)
+        else:
+            os.environ["VOS_LAST_REPLAY"] = _old_env
+print("replay flush after replay playback ok")
 print("ALL SMOKE TESTS PASSED (incl. library/app)")
 
 

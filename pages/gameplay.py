@@ -246,7 +246,7 @@ class GameplayDraw:
             if bubbles is None:
                 bubbles = self._hold_bubbles = []
             now_b = time.perf_counter()
-            for _ in range(6):
+            for _ in range(4):
                 bubbles.append((lane, now_b,
                                 random.uniform(-0.30, 0.30),
                                 random.uniform(6, 15),
@@ -276,19 +276,58 @@ class GameplayDraw:
                                * getattr(self, "_bubble_speed", 1.0))
             rr = max(1, int(r * (0.7 + 0.5 * age)
                             * self._bubble_scale()))
-            alpha = int(215 * (1 - age / 0.95))
-            layer = pygame.Surface((rr * 2 + 6, rr * 2 + 6),
-                                   pygame.SRCALPHA)
+            alpha = int(215 * (1 - age / 0.95)) // 16 * 16
+            # dense sections keep ~100+ bubbles alive; allocating
+            # + drawing a surface per bubble per frame was the
+            # top frame cost. Quantized (r, alpha) sprite cache.
+            cache = getattr(self, "_bubble_cache", None)
+            if cache is None:
+                cache = self._bubble_cache = {}
+            layer = cache.get((rr, alpha))
+            if layer is None:
+                layer = pygame.Surface((rr * 2 + 6, rr * 2 + 6),
+                                       pygame.SRCALPHA)
+                c0 = rr + 3
+                pygame.draw.circle(layer, (170, 235, 255, alpha // 3),
+                                   (c0, c0), rr)
+                pygame.draw.circle(layer, (200, 245, 255, alpha),
+                                   (c0, c0), rr, 2)
+                pygame.draw.circle(layer, (255, 255, 255, alpha),
+                                   (c0 - rr // 3, c0 - rr // 3),
+                                   max(1, rr // 4))
+                if len(cache) > 256:
+                    cache.clear()
+                cache[(rr, alpha)] = layer
             c = rr + 3
-            pygame.draw.circle(layer, (170, 235, 255, alpha // 3),
-                               (c, c), rr)
-            pygame.draw.circle(layer, (200, 245, 255, alpha),
-                               (c, c), rr, 2)
-            pygame.draw.circle(layer, (255, 255, 255, alpha),
-                               (c - rr // 3, c - rr // 3),
-                               max(1, rr // 4))
             surf.blit(layer, (cx - c, cy - c))
-        self._hold_bubbles = alive[-160:]
+        self._hold_bubbles = alive[-80:]
+
+    def _hit_bubble_img(self, rim, r, alpha, fill_a, hi_a, width):
+        """Cached hit bubble sprite (quantized r/alpha): dense
+        sections spawn several per frame, each used to allocate
+        and draw a fresh surface."""
+        cache = getattr(self, "_hitbubble_cache", None)
+        if cache is None:
+            cache = self._hitbubble_cache = {}
+        key = (rim, r, alpha, fill_a, hi_a, width)
+        layer = cache.get(key)
+        if layer is None:
+            pad = 28
+            layer = pygame.Surface((r * 2 + pad * 2, r * 2 + pad * 2),
+                                   pygame.SRCALPHA)
+            c = layer.get_width() // 2
+            pygame.draw.circle(layer, (*rim, fill_a), (c, c), r)
+            pygame.draw.circle(layer, (*rim, alpha), (c, c), r, width)
+            hr = max(2, int(r * 0.22))
+            pygame.draw.circle(layer, (255, 255, 255, hi_a),
+                               (c - int(r * 0.38), c - int(r * 0.42)), hr)
+            pygame.draw.circle(layer, (255, 255, 255, hi_a * 3 // 5),
+                               (c + int(r * 0.30), c + int(r * 0.45)),
+                               max(1, int(r * 0.10)))
+            if len(cache) > 256:
+                cache.clear()
+            cache[key] = layer
+        return layer
 
     def _draw_effects(self, surf, x0, lane_w, judge_y):
         self._draw_hold_bubbles(surf, x0, lane_w, judge_y)
@@ -312,10 +351,19 @@ class GameplayDraw:
             cy = judge_y
             # osu!mania-style white flash at the key on hit
             if eff["grade"] in ("PERFECT", "GREAT", "GOOD") and age < 0.14:
-                fa = int(105 * (1 - age / 0.14))
-                flash = pygame.Surface((lane_w + 44, 92), pygame.SRCALPHA)
-                pygame.draw.ellipse(flash, (255, 255, 255, fa),
-                                    (0, 0, lane_w + 44, 92))
+                fa = int(105 * (1 - age / 0.14)) // 15 * 15
+                cache = getattr(self, "_hitflash_cache", None)
+                if cache is None:
+                    cache = self._hitflash_cache = {}
+                flash = cache.get((lane_w, fa))
+                if flash is None:
+                    flash = pygame.Surface((lane_w + 44, 92),
+                                           pygame.SRCALPHA)
+                    pygame.draw.ellipse(flash, (255, 255, 255, fa),
+                                        (0, 0, lane_w + 44, 92))
+                    if len(cache) > 64:
+                        cache.clear()
+                    cache[(lane_w, fa)] = flash
                 surf.blit(flash, (cx - (lane_w + 44) // 2, cy - 46))
             # round bubble that swells and bursts (original-game feel)
             if eff["grade"] in ("PERFECT", "GREAT", "GOOD"):
@@ -326,45 +374,25 @@ class GameplayDraw:
                 rim = rim_colors[eff["grade"]]
                 burst_at = 0.12
                 if age < burst_at:
-                    # swelling glossy bubble
                     f = age / burst_at
                     ease = 1.0 - (1.0 - f) ** 2
                     r = lane_w * scale * (0.10 + 0.60 * ease) \
                         * self._bubble_scale()
-                    layer = pygame.Surface((int(r * 2) + 56, int(r * 2) + 56),
-                                           pygame.SRCALPHA)
-                    c = layer.get_width() // 2
-                    pygame.draw.circle(layer, (*rim, 70), (c, c), int(r))
-                    pygame.draw.circle(layer, (*rim, 235), (c, c), int(r),
-                                       max(2, int(3 + 3 * f)))
-                    # glossy highlight, upper-left
-                    hr = max(2, int(r * 0.22))
-                    pygame.draw.circle(
-                        layer, (255, 255, 255, 200),
-                        (c - int(r * 0.38), c - int(r * 0.42)), hr)
-                    pygame.draw.circle(
-                        layer, (255, 255, 255, 120),
-                        (c + int(r * 0.30), c + int(r * 0.45)),
-                        max(1, int(r * 0.10)))
-                    surf.blit(layer, (cx - c, cy - c))
+                    layer = self._hit_bubble_img(
+                        rim, int(r) // 2 * 2, 235, 70, 200,
+                        max(2, int(3 + 3 * f)))
                 else:
-                    # fade out in place: no ring, no droplets
                     bf = (age - burst_at) / (life - burst_at)
                     r = lane_w * scale * 0.70 * (1.0 + 0.12 * bf) \
                         * self._bubble_scale()
-                    alpha = int(235 * (1.0 - bf))
-                    layer = pygame.Surface((int(r * 2) + 12, int(r * 2) + 12),
-                                           pygame.SRCALPHA)
-                    c = layer.get_width() // 2
-                    pygame.draw.circle(layer, (*rim, int(70 * (1 - bf))),
-                                       (c, c), int(r))
-                    pygame.draw.circle(layer, (*rim, alpha), (c, c), int(r),
-                                       max(1, int(6 * (1.0 - bf))))
-                    hr = max(2, int(r * 0.22))
-                    pygame.draw.circle(
-                        layer, (255, 255, 255, int(200 * (1 - bf))),
-                        (c - int(r * 0.38), c - int(r * 0.42)), hr)
-                    surf.blit(layer, (cx - c, cy - c))
+                    layer = self._hit_bubble_img(
+                        rim, int(r) // 2 * 2,
+                        int(235 * (1.0 - bf)) // 20 * 20,
+                        int(70 * (1 - bf)) // 10 * 10,
+                        int(200 * (1 - bf)) // 20 * 20,
+                        max(1, int(6 * (1.0 - bf))))
+                c = layer.get_width() // 2
+                surf.blit(layer, (cx - c, cy - c))
             # particles with slight gravity
             for vx, vy, size in eff["particles"]:
                 px = cx + vx * age
@@ -543,8 +571,18 @@ class GameplayDraw:
                 tint = {"PERFECT": (70, 130, 160), "GREAT": (60, 140, 95),
                         "GOOD": (140, 120, 60), "HOLD": (90, 85, 60)
                         }.get(flash[1], (60, 60, 80))
-                overlay = pygame.Surface((lane_w, h), pygame.SRCALPHA)
-                overlay.fill((*tint, int(90 * f)))
+                a = int(90 * f) // 10 * 10
+                cache = getattr(self, "_flash_cache", None)
+                if cache is None:
+                    cache = self._flash_cache = {}
+                overlay = cache.get((lane_w, h, tint, a))
+                if overlay is None:
+                    overlay = pygame.Surface((lane_w, h),
+                                             pygame.SRCALPHA)
+                    overlay.fill((*tint, a))
+                    if len(cache) > 128:
+                        cache.clear()
+                    cache[(lane_w, h, tint, a)] = overlay
                 surf.blit(overlay, (x, 0))
             if lane in game.held or now < self._pressed_until[lane]:
                 # beam rising from the key to 1/3 of the field,
@@ -812,6 +850,61 @@ class GameplayDraw:
         self._text(surf, "Esc cancels", cx, cy + 110, 18,
                    LIGHT_DIM, align="center")
 
+    def _outlined_combo(self, text, size):
+        cache = getattr(self, "_outlined_cache", None)
+        if cache is None:
+            cache = self._outlined_cache = {}
+        key = ("combo", text, size, getattr(self, "ui_scale", 1.0))
+        img = cache.get(key)
+        if img is None:
+            base = self._combo_img(text, size)
+            raw = base.surf if isinstance(base, ScaledImg) else base
+            outline = self.font(size, True).render(
+                text, True, (18, 22, 34))
+            oraw = outline.surf if isinstance(
+                outline, ScaledImg) else outline
+            pad = round(4 * getattr(self, "ui_scale", 1.0)) + 1
+            comp = pygame.Surface(
+                (raw.get_width() + pad * 2,
+                 raw.get_height() + pad * 2), pygame.SRCALPHA)
+            for dx, dy in ((-pad, 0), (pad, 0), (0, -pad), (0, pad)):
+                comp.blit(oraw, (pad + dx, pad + dy))
+            comp.blit(raw, (pad, pad))
+            img = ScaledImg(comp, base.scale) if isinstance(
+                base, ScaledImg) else comp
+            if len(cache) > 128:
+                cache.clear()
+            cache[key] = img
+        return img
+
+    def _outlined_text(self, text, size, color, outline_color, off):
+        cache = getattr(self, "_outlined_cache", None)
+        if cache is None:
+            cache = self._outlined_cache = {}
+        key = ("text", text, size, color,
+               getattr(self, "ui_scale", 1.0))
+        img = cache.get(key)
+        if img is None:
+            base = self.font(size, True).render(text, True, color)
+            raw = base.surf if isinstance(base, ScaledImg) else base
+            outline = self.font(size, True).render(
+                text, True, outline_color)
+            oraw = outline.surf if isinstance(
+                outline, ScaledImg) else outline
+            pad = round(off * getattr(self, "ui_scale", 1.0)) + 1
+            comp = pygame.Surface(
+                (raw.get_width() + pad * 2,
+                 raw.get_height() + pad * 2), pygame.SRCALPHA)
+            for dx, dy in ((-pad, 0), (pad, 0), (0, -pad), (0, pad)):
+                comp.blit(oraw, (pad + dx, pad + dy))
+            comp.blit(raw, (pad, pad))
+            img = ScaledImg(comp, base.scale) if isinstance(
+                base, ScaledImg) else comp
+            if len(cache) > 128:
+                cache.clear()
+            cache[key] = img
+        return img
+
     def _draw_hud(self, surf, game, fps, refresh_hz, app=None):
         w, h = surf.get_size()
         if getattr(self, "_static_build", False):
@@ -839,12 +932,9 @@ class GameplayDraw:
             age = time.perf_counter() - self._combo_pop_t
             pop = 1.0 + 0.20 * max(0.0, 1.0 - age / 0.16) ** 1.5
             size = int(96 * pop) // 4 * 4
-            img = self._combo_img(text, size)
-            outline = self.font(size, True).render(text, True, (18, 22, 34))
+            img = self._outlined_combo(text, size)
             tx = self._field_center(w, h) - img.get_width() // 2
             ty = int(h * 0.09)
-            for dx, dy in ((-4, 0), (4, 0), (0, -4), (0, 4)):
-                surf.blit(outline, (tx + dx, ty + dy))
             surf.blit(img, (tx, ty))
         if game.last_judgment:
             grade, dt_ms, when = game.last_judgment
@@ -856,12 +946,10 @@ class GameplayDraw:
                 text = grade if grade in ("MISS", "BAD") or \
                     not game.debug else f"{grade} {dt_ms:+.0f}ms"
                 pop = int(34 + 16 * max(0.0, 1.0 - age / 0.18)) // 2 * 2
-                img = self.font(pop, True).render(text, True, color)
-                outline = self.font(pop, True).render(text, True, (10, 10, 16))
+                img = self._outlined_text(text, pop, color,
+                                          (10, 10, 16), 2)
                 tx = self._field_center(w, h) - img.get_width() // 2
                 ty = int(h * 0.09) + 128   # just under the combo
-                for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
-                    surf.blit(outline, (tx + dx, ty + dy))
                 surf.blit(img, (tx, ty))
 
         if self._in_trim_loop(game):
@@ -905,11 +993,8 @@ class GameplayDraw:
             img = self.font(17, True).render(msg, True, ACCENT)
             pill = pygame.Rect(w - img.get_width() - 42, h - 52,
                                img.get_width() + 24, 34)
-            overlay = pygame.Surface(pill.size, pygame.SRCALPHA)
-            pygame.draw.rect(overlay, (255, 255, 255, 190),
-                             overlay.get_rect(), border_radius=17)
-            surf.blit(overlay, pill.topleft)
-            surf.blit(img, (pill.x + 12, pill.y + 6))
+            self._draw_text_pill(surf, pill, (255, 255, 255, 190),
+                                 17, msg, 17, ACCENT, True, 12, 6)
         # empty-press diagnostic: did the key register, how far off?
         if game.debug and game.last_press:
             lane, nearest_ms, when = game.last_press

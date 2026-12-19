@@ -84,7 +84,8 @@ class SelectDraw:
             elif self.frosted:
                 self._card(surf, rect, PANEL, PANEL_BORDER,
                            radius=10, alpha=96)
-            self._text(surf, label, 44, int(fy) + 5, 18,
+            lx, ly = self._anchor_pos(surf, rect.x, rect.y, 16, 5)
+            self._text(surf, label, lx, ly, 18,
                        TEXT if sel else DIM, sel, max_w=370)
             # click area = visible part only: rows sliding in/out
             # are clipped to the frame when drawn, and an
@@ -101,18 +102,51 @@ class SelectDraw:
         label = app.search or "Search: e.g. lv:5-9 author:zun bpm>140"
         text_x = sx + 16
         sel = app._search_sel() if app.focus == "search" else None
+        # selection highlight + caret anchored in device px to
+        # the rendered text width: as logical rect/line they
+        # rounded separately from the text blit, so their
+        # offset from the glyphs varied as the text changed
+        def _raw_w(img):
+            return img.surf.get_width() \
+                if isinstance(img, ScaledImg) else img.get_width()
         if sel and app.search:
-            x1 = text_x + (self.font(19).render(app.search[:sel[0]], True, TEXT).get_width() if sel[0] else 0)
-            x2 = text_x + self.font(19).render(app.search[:sel[1]], True, TEXT).get_width()
-            hl = pygame.Surface((max(2, x2 - x1), 26),
-                                pygame.SRCALPHA)
-            hl.fill((40, 150, 255, 90))
-            surf.blit(hl, (x1, 31))
+            if isinstance(surf, ScaledSurf):
+                k = surf.k
+                x1 = round(text_x * k) + (_raw_w(self.font(19).render(
+                    app.search[:sel[0]], True, TEXT)) if sel[0] else 0)
+                x2 = round(text_x * k) + _raw_w(self.font(19).render(
+                    app.search[:sel[1]], True, TEXT))
+                hl = pygame.Surface(
+                    (max(2, x2 - x1), max(2, round(26 * k))),
+                    pygame.SRCALPHA)
+                hl.fill((40, 150, 255, 90))
+                surf.blit(ScaledImg(hl, k),
+                          (x1 / k, (round(24 * k) + round(7 * k)) / k))
+            else:
+                x1 = text_x + (self.font(19).render(app.search[:sel[0]], True, TEXT).get_width() if sel[0] else 0)
+                x2 = text_x + self.font(19).render(app.search[:sel[1]], True, TEXT).get_width()
+                hl = pygame.Surface((max(2, x2 - x1), 26),
+                                    pygame.SRCALPHA)
+                hl.fill((40, 150, 255, 90))
+                surf.blit(hl, (x1, 31))
         self._text(surf, label, text_x, 34, 19,
                    TEXT if app.search else DIM, max_w=rect.width - 32)
         if app.focus == "search" and int(time.perf_counter() * 2) % 2 == 0:
-            cx = self._search_caret_x(text_x, app)
-            pygame.draw.line(surf, FOCUS_FRAME, (cx, 32), (cx, 58), 2)
+            if isinstance(surf, ScaledSurf):
+                k = surf.k
+                prefix = app.search[:app.search_caret]
+                dev_x = round(text_x * k) + (_raw_w(
+                    self.font(19).render(prefix, True, TEXT))
+                    if prefix else 0)
+                pygame.draw.line(
+                    surf.canvas, FOCUS_FRAME,
+                    (dev_x, round(24 * k) + round(8 * k)),
+                    (dev_x, round(24 * k) + round(34 * k)),
+                    max(1, round(2 * k)))
+            else:
+                cx = self._search_caret_x(text_x, app)
+                pygame.draw.line(surf, FOCUS_FRAME, (cx, 32),
+                                 (cx, 58), 2)
         app.click_regions.append((rect, "search", None))
         search_frame = rect
         status = (f"{len(app.entries)} "
@@ -147,10 +181,12 @@ class SelectDraw:
             if active:
                 pygame.draw.rect(surf, FOCUS_FRAME, chip, 2,
                                  border_radius=12)
-            self._text(surf, label, chip_x + 10, 74, 14,
+            lx, ly = self._anchor_pos(surf, chip.x, chip.y, 10, 4)
+            self._text(surf, label, lx, ly, 14,
                        TEXT if active else DIM, active)
-            self._text(surf, "×", chip_x + chip_w - 10 - x_w, 73,
-                       15, DIM)
+            xx, xy = self._anchor_pos(surf, chip.right, chip.y,
+                                      -10, 3)
+            self._text(surf, "×", xx, xy, 15, DIM, align="right")
             app.click_regions.append((chip, "recent_filter", query))
             app.click_regions.append(
                 (pygame.Rect(chip_x + 10 + label_w + 4, 70,
@@ -199,28 +235,32 @@ class SelectDraw:
             sel = idx == app.cursor
             if sel:
                 song_sel_rect = pygame.Rect(x, y, rw, rh)
-            self._text(surf, e["title"], x + 34, y + 8,
+            tx, ty = self._anchor_pos(surf, x, y, 34, 8)
+            self._text(surf, e["title"], tx, ty,
                        20 + round(5 * fq), TEXT, sel, max_w=rw - 150)
             dur = practice.fmt_time(e["duration"]) \
                 if e.get("duration") is not None else "…"
+            tx, ty = self._anchor_pos(surf, x, y, 34,
+                                      int(40 + 2 * fq))
             self._text(surf, f"#{library.file_stem(e)} · "
                              f"{e['artist'] or '-'} · Lv{e['level']} · "
                              f"{dur}",
-                       x + 34, y + int(40 + 2 * fq), 16, DIM,
-                       max_w=rw - 150)
+                       tx, ty, 16, DIM, max_w=rw - 150)
             best = library.best_overall(app.scores, app.song_key(e))
             if best:
                 gcol = GRADE_COLORS.get(best["grade"], DIM)
                 gsize = 48 + round(6 * fq)
-                self._text(surf, best["grade"], x + rw - 84,
-                           y + 8,
+                gx, gy = self._anchor_pos(surf, x + rw, y, -84, 8)
+                self._text(surf, best["grade"], gx, gy,
                            gsize, gcol, True,
                            outline=(255, 255, 255))
                 if library.is_all_combo(best):
                     self._ac_badge(surf, x + rw - 84 + gsize * 0.3,
                                    y + 8, gsize)
             if app.song_key(e) in app.scores.get("favorites", []):
-                self._text(surf, "★", x + rw - 122, y + 16, 22, CANDY_PINK)
+                sx_, sy_ = self._anchor_pos(surf, x + rw, y,
+                                            -122, 16)
+                self._text(surf, "★", sx_, sy_, 22, CANDY_PINK)
             # click area = visible part only: the row above the
             # carousel is drawn clipped to the list frame, but
             # its full rect reaches up over the search box and
@@ -560,6 +600,8 @@ class SelectKeys:
         if event.key == pygame.K_ESCAPE or \
                 event.key == self.binding("end_song"):
             self._esc_latched = False
+        if event.key == pygame.K_SPACE:
+            self._space_latched = False
         if self._nav_hold and event.key == self._nav_hold["key"]:
             self._nav_hold = None
 

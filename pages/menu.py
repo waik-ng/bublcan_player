@@ -28,7 +28,41 @@ class MenuDraw:
             _x += self._text(surf, _ch, _x, 118, 60,
                              _bubble[_i % 4], True)
         _x += self._text(surf, " Player", _x, 118, 60, TEXT, True)
-        self._text(surf, "v1.1.0", _x + 14, 152, 20, DIM, True)
+        # version label is a link to the GitHub repo: hover
+        # recolors + underlines it and shows a hand cursor;
+        # click region is in logical coords like every other
+        # region, so content scaling/mouse mapping just works
+        _vw = self.font(20, True).render("v1.1.0", True, DIM).get_width()
+        _vrect = pygame.Rect(_x + 10, 148, _vw + 8, 30)
+        try:
+            _mpos = _mouse_content_pos(
+                pygame.mouse.get_pos(),
+                app.settings.get("content_scale", 1.0))
+        except Exception:
+            _mpos = (-1, -1)
+        _hover = _vrect.collidepoint(_mpos)
+        try:
+            pygame.mouse.set_cursor(
+                pygame.SYSTEM_CURSOR_HAND if _hover
+                else pygame.SYSTEM_CURSOR_ARROW)
+        except Exception:
+            pass
+        _vcolor = (0, 140, 255) if _hover else DIM
+        self._text(surf, "v1.1.0", _x + 14, 152, 20, _vcolor, True)
+        if _hover:
+            pygame.draw.line(surf, _vcolor, (_x + 14, 176),
+                             (_x + 14 + _vw, 176), 2)
+            # tooltip pill under the label (logical coords, so
+            # it scales with the rest of the content)
+            _tip = "Check for Updates"
+            _tw = self.font(15, True).render(
+                _tip, True, LIGHT_TEXT).get_width()
+            _pill = pygame.Rect(_x + 10, 184, _tw + 24, 30)
+            pygame.draw.rect(surf, (28, 52, 86), _pill,
+                             border_radius=15)
+            self._text(surf, _tip, _pill.x + 12, _pill.y + 6,
+                       15, LIGHT_TEXT, True)
+        app.click_regions.append((_vrect, "version_link", None))
         root = (app.settings.get("library_root") or "(not set)").replace("\\", "/")
         self._text(surf, f"Library: {root}", 62, 286, 18, DIM, max_w=440)
         _n = len(app.index.entries)

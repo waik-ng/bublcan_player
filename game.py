@@ -82,6 +82,7 @@ class Game:
         self._learn_preview_started = 0.0
         self._learn_preview_cache = {}
         self.learn_geom = None      # renderer-published hit geometry
+        self._learn_stats_cache = None  # (key, trim_stats dict)
         self.learn_drag = None      # "start" | "end" | "playhead"
         self._was_playing = False
         self.bpm_locked = False     # detail flow: BPM fixed in-game
@@ -485,9 +486,16 @@ class Game:
                            total_notes=self.total_notes, rank=None,
                            replay=self.replay_mode)
         # last-play replay: formal runs only (early Esc end keeps
-        # whatever was played); replay playback never overwrites
-        self.last_replay_data = None
-        if (not self.replay_mode and not self.demo_auto
+        # whatever was played); replay playback never overwrites.
+        # Same accuracy >= 60% gate as leaderboard/learning: a
+        # poor run is not worth keeping as the replay (user rule
+        # 2026-12-19), so the previous replay stays.
+        # Do NOT clear last_replay_data on a non-formal finish:
+        # it holds the freshest formal run in memory until the
+        # exit flush, and clearing it here (then re-reading the
+        # stale file) lost the replay if the user watched the
+        # replay before quitting.
+        if (_record and not self.replay_mode and not self.demo_auto
                 and not self.demo_sandbox
                 and self.loop_section is None and self.chart_path):
             self.last_replay_data = self.replay_data()
@@ -562,8 +570,19 @@ class Game:
         return tm.tt_to_sec(tt0), tm.tt_to_sec(tt1)
 
     def learn_stats(self):
-        return practice.trim_stats(self.chart, self.learn_plays,
-                                   *self.learn_trim)
+        # trim_stats scans every chart note + every recorded
+        # event; the panel asks for it every frame, which was
+        # the biggest single cost in practice (~half the panel
+        # draw). Inputs only change on trim/plays/chart change.
+        key = (id(self.chart), id(self.learn_plays),
+               len(self.learn_plays), self.learn_trim)
+        cache = self._learn_stats_cache
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        stats = practice.trim_stats(self.chart, self.learn_plays,
+                                    *self.learn_trim)
+        self._learn_stats_cache = (key, stats)
+        return stats
 
     def _clamp_playhead(self):
         tt0, tt1 = self.learn_trim_tt()
