@@ -391,7 +391,7 @@ def load_chart(path):
     return chart
 
 
-def load_samples(ojm_path):
+def load_samples(ojm_path, progress=None):
     """{sample_id (1-based): (kind, bytes)} from an M30 .ojm."""
     with open(ojm_path, "rb") as f:
         data = f.read()
@@ -403,14 +403,24 @@ def load_samples(ojm_path):
     p = struct.unpack_from("<i", data, 16)[0]
     key = b"nami"
     samples = {}
-    for _ in range(count):
+    for i in range(count):
+        if progress is not None and i % 16 == 0:
+            progress(i / max(1, count))
         if p + 52 > len(data):
             break
         size = struct.unpack_from("<i", data, p + 32)[0]
         codec = struct.unpack_from("<h", data, p + 36)[0]
         ref = struct.unpack_from("<h", data, p + 44)[0]
         raw = data[p + 52:p + 52 + size]
-        dec = bytes(b ^ key[i % 4] for i, b in enumerate(raw))
+        # repeating-key XOR via big ints: the per-byte Python
+        # loop took ~1.4s on V3 with no progress to show
+        if raw:
+            mask = (key * (len(raw) // 4 + 1))[:len(raw)]
+            dec = (int.from_bytes(raw, "little")
+                   ^ int.from_bytes(mask, "little")
+                   ).to_bytes(len(raw), "little")
+        else:
+            dec = raw
         kind = "ogg" if dec[:4] == b"OggS" else "raw"
         sid = ref + (1000 if codec == 0 else 0)
         samples[sid] = (kind, dec if kind == "ogg" else raw)

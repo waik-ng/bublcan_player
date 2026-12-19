@@ -93,6 +93,8 @@ DEFAULT_SETTINGS = {
     "judge_good_ms": 140,
     "recent_filters": [],       # recent search queries, newest first
     "last_filter": "",          # active search filter, restored
+    "folder_filters": {},       # folder -> its own search filter
+    "folder_recent_filters": {},  # folder -> recent-filter chips
     "content_scale": 1.0,       # UI content scale inside fixed window
     "frosted_opacity_pct": 50,  # glass tint strength 0-100%
                                  # (100 = original look)
@@ -138,32 +140,95 @@ def set_last_filter(settings, query):
     return True
 
 
-def push_recent_filter(settings, query):
-    """Remember a confirmed search query (move-to-front, capped).
-    Empty queries are ignored. Returns True if the list changed."""
+def normalize_folder_filters(value):
+    """Sanitize {folder: filter}: string keys, stripped values,
+    empty filters dropped (absent = no filter)."""
+    out = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                out[k] = v.strip()
+    return out
+
+
+def get_folder_filter(settings, folder):
+    return normalize_folder_filters(
+        settings.get("folder_filters")).get(folder, "")
+
+
+def set_folder_filter(settings, folder, query):
+    """Remember folder's own filter; also mirrors last_filter.
+    Returns True if changed."""
+    query = normalize_last_filter(query)
+    filters = normalize_folder_filters(settings.get("folder_filters"))
+    old = filters.get(folder, "")
+    if query:
+        filters[folder] = query
+    else:
+        filters.pop(folder, None)
+    settings["folder_filters"] = filters
+    changed = set_last_filter(settings, query)
+    return changed or old != query
+
+
+def normalize_folder_recent_filters(value):
+    """Sanitize {folder: [recent queries]}: string keys, each
+    list normalized, empty lists dropped (absent = no chips)."""
+    out = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str):
+                recents = normalize_recent_filters(v)
+                if recents:
+                    out[k] = recents
+    return out
+
+
+def get_folder_recent_filters(settings, folder):
+    """Recent-filter chips for one folder (newest first)."""
+    return normalize_folder_recent_filters(
+        settings.get("folder_recent_filters")).get(folder, [])
+
+
+def _set_folder_recent_filters(settings, folder, recents):
+    all_recents = normalize_folder_recent_filters(
+        settings.get("folder_recent_filters"))
+    if recents:
+        all_recents[folder] = recents
+    else:
+        all_recents.pop(folder, None)
+    settings["folder_recent_filters"] = all_recents
+    # legacy mirror: global list = Recent folder's chips
+    settings["recent_filters"] = all_recents.get("@recent", [])
+
+
+def push_recent_filter(settings, query, folder="@recent"):
+    """Remember a confirmed search query in folder's chips
+    (move-to-front, capped). Empty queries are ignored.
+    Returns True if that folder's list changed."""
     query = (query or "").strip()
     if not query:
         return False
-    recents = [q for q in normalize_recent_filters(
-        settings.get("recent_filters"))
-        if q.casefold() != query.casefold()]
+    old = get_folder_recent_filters(settings, folder)
+    recents = [q for q in old if q.casefold() != query.casefold()]
     recents.insert(0, query)
     recents = recents[:RECENT_FILTERS_MAX]
-    if recents == settings.get("recent_filters"):
+    if recents == old:
         return False
-    settings["recent_filters"] = recents
+    _set_folder_recent_filters(settings, folder, recents)
     return True
 
 
-def remove_recent_filter(settings, query):
-    """Drop one recent filter. Returns True if it was present."""
-    recents = normalize_recent_filters(settings.get("recent_filters"))
+def remove_recent_filter(settings, query, folder="@recent"):
+    """Drop one recent filter from folder's chips.
+    Returns True if it was present."""
+    recents = get_folder_recent_filters(settings, folder)
     kept = [q for q in recents if q != query]
     if kept == recents:
-        settings["recent_filters"] = recents
         return False
-    settings["recent_filters"] = kept
+    _set_folder_recent_filters(settings, folder, kept)
     return True
+
 
 SCROLL_MIN, SCROLL_MAX, SCROLL_STEP = 0.4, 3.0, 0.25
 # judgment windows (ms): sane ranges, 5 ms steps, strictly ordered
@@ -341,11 +406,21 @@ def _load_json(path, default):
         return default
 
 
-def _save_json(path, data):
+def _save_json(path, data, compact=False):
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
+    if compact:
+        # machine-only files (scores/replay): indent=1 made
+        # song-end saves cost tens of ms; dumps() is C-encoded
+        text = json.dumps(data, ensure_ascii=False,
+                          separators=(",", ":"))
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
+
+
 
 
 # ------------------------------------------------------------- settings
@@ -392,10 +467,21 @@ def load_settings(path=None):
      settings["judge_good_ms"]) = clamp_judge_windows(
         settings["judge_perfect_ms"], settings["judge_great_ms"],
         settings["judge_good_ms"])
-    settings["recent_filters"] = normalize_recent_filters(
-        settings.get("recent_filters"))
+    settings["folder_recent_filters"] = \
+        normalize_folder_recent_filters(
+            settings.get("folder_recent_filters"))
+    if not settings["folder_recent_filters"]:
+        # migrate legacy global chips to the Recent folder
+        legacy = normalize_recent_filters(
+            settings.get("recent_filters"))
+        if legacy:
+            settings["folder_recent_filters"] = {"@recent": legacy}
+    settings["recent_filters"] = \
+        settings["folder_recent_filters"].get("@recent", [])
     settings["last_filter"] = normalize_last_filter(
         settings.get("last_filter"))
+    settings["folder_filters"] = normalize_folder_filters(
+        settings.get("folder_filters"))
     # migrate window_scale (OS window resize, removed: it
     # black-screened) to content_scale, capped at 100%
     if "content_scale" not in saved and "window_scale" in saved:
@@ -437,7 +523,8 @@ def load_scores(path=None):
 
 
 def save_scores(scores, path=None):
-    _save_json(_path("scores.json", path), scores)
+    _save_json(_path("scores.json", path), scores, compact=True)
+
 
 
 # ------------------------------------------------------------ replay
@@ -455,11 +542,16 @@ def load_last_replay(path=None):
 
 
 def save_last_replay(replay, path=None):
-    _save_json(last_replay_path(path), replay)
+    _save_json(last_replay_path(path), replay, compact=True)
+
 
 
 def song_record(scores, song_key):
-    return scores["songs"].setdefault(song_key, {"speeds": {}})
+    # copy-on-write: earlier references keep the old dict
+    songs = scores.setdefault("songs", {})
+    song = dict(songs.get(song_key, {"speeds": {}}))
+    songs[song_key] = song
+    return song
 
 
 def speed_record(scores, song_key, speed_pct, create=False):
@@ -524,9 +616,24 @@ def effective_scroll(scores, song_key, speed_pct, settings, song_bpm):
                                             SCROLL_STEP)), True
 
 
+def _cow_speed_rec(scores, song_key, speed_pct):
+    """Copy-on-write speed record: copies song/speeds/rec/board
+    along the edited path and republishes."""
+    songs = scores.setdefault("songs", {})
+    song = dict(songs.get(song_key, {}))
+    speeds = dict(song.get("speeds", {}))
+    rec = dict(speeds.get(str(int(speed_pct)),
+                          {"scroll": None, "scores": []}))
+    rec["scores"] = list(rec.get("scores", []))
+    speeds[str(int(speed_pct))] = rec
+    song["speeds"] = speeds
+    songs[song_key] = song
+    return rec
+
+
 def set_scroll_override(scores, song_key, speed_pct, scroll):
     """scroll=None resets to inverse-effective-BPM auto."""
-    rec = speed_record(scores, song_key, speed_pct, create=True)
+    rec = _cow_speed_rec(scores, song_key, speed_pct)
     rec["scroll"] = None if scroll is None else \
         max(SCROLL_MIN, min(SCROLL_MAX, round(scroll, 2)))
 
@@ -561,8 +668,8 @@ def score_result(counts, total_notes):
 
 def add_score(scores, song_key, speed_pct, entry):
     """Insert into the per-speed top 10; return 1-based rank or None."""
-    rec = speed_record(scores, song_key, speed_pct, create=True)
-    board = rec.setdefault("scores", [])
+    rec = _cow_speed_rec(scores, song_key, speed_pct)
+    board = rec["scores"]
     board.append(entry)
     board.sort(key=lambda e: (-e["score"], e.get("date", "")))
     del board[10:]
@@ -583,7 +690,7 @@ def clear_leaderboard(scores, song_key, speed_pct=None):
         rec = speeds.get(k)
         if rec and rec.get("scores"):
             removed += len(rec["scores"])
-            rec["scores"] = []
+            _cow_speed_rec(scores, song_key, int(k))["scores"] = []
     return removed
 
 
@@ -609,20 +716,23 @@ def best_overall(scores, song_key):
 
 
 def toggle_favorite(scores, song_key):
-    favs = scores.setdefault("favorites", [])
+    favs = list(scores.get("favorites", []))   # copy-on-write
     if song_key in favs:
         favs.remove(song_key)
+        scores["favorites"] = favs
         return False
     favs.append(song_key)
+    scores["favorites"] = favs
     return True
 
 
 def touch_recent(scores, song_key, limit=50):
-    recent = scores.setdefault("recent", [])
+    recent = list(scores.get("recent", []))    # copy-on-write
     if song_key in recent:
         recent.remove(song_key)
     recent.insert(0, song_key)
     del recent[limit:]
+    scores["recent"] = recent
 
 
 # ---------------------------------------------------------------- index
@@ -835,21 +945,14 @@ class LibraryIndex:
         os.replace(tmp, self.cache_path)
 
     def _schedule_save(self, delay=3.0):
-        """Debounced cache save: browsing songs fills detail one by
-        one; coalesce those into one write a few seconds later
-        (flush_cache() on exit covers the tail)."""
-        with self._lock:
-            if self._save_timer is not None:
-                self._save_timer.cancel()
-            self._save_timer = threading.Timer(delay, self.flush_cache)
-            self._save_timer.daemon = True
-            self._save_timer.start()
+        """State lives in memory during runtime; the cache file
+        is written only on exit (flush_cache). Detail fills just
+        leave the dirty flag set by _mutated()."""
+        pass
 
     def flush_cache(self):
+        """Exit-time write (only caller that touches the file)."""
         with self._lock:
-            if self._save_timer is not None:
-                self._save_timer.cancel()
-                self._save_timer = None
             dirty = self._dirty
         if dirty:
             self.save_cache()
@@ -950,8 +1053,7 @@ class LibraryIndex:
             stats = {"total": len(found), "parsed": parsed,
                      "indexed": len(self.entries),
                      "errors": len(self.errors)}
-        if changed:
-            self.save_cache()
+        # in-memory only during runtime; written on exit
         return stats
 
     def fill_detail(self, entry, save=True):

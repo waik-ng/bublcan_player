@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+build/
+dist/
+practice_stats.json
+*.vos
+# ...but the bundled demo song ships with the repo
+!songs/demo/demo.vos
+# original-game effect sound, local use only -- do not publish
+uh_oh.wav
+settings.json
+scores.json
+index_cache.json
+last_replay.json
+debug.log

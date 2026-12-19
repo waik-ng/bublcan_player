@@ -1,5 +1,5 @@
 """Headless smoke tests: SDL dummy drivers + silent clock engine."""
-import os, sys, tempfile
+import os, sys, tempfile, time
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -370,6 +370,17 @@ res = game.finish_run(early=True)
 assert sum(game.counts.values()) == 0 < game.total_notes
 assert res["accuracy"] == 0.0 and res["early"]
 print("finish flush / accuracy continuity ok")
+# completion = judged/total: Esc in the tail after last note -> 1.0 + AC;
+# mid-song Esc -> <1, no AC
+game = Game(); game.load(f"{FILES}/6033.vos")
+game.counts["PERFECT"] = game.total_notes
+res = game.finish_run(early=True)
+assert res["completion"] == 1.0 and _lib.is_all_combo(res), res
+game = Game(); game.load(f"{FILES}/6033.vos")
+game.counts["PERFECT"] = game.total_notes // 2
+res = game.finish_run(early=True)
+assert 0 < res["completion"] < 1.0 and not _lib.is_all_combo(res), res
+print("completion judged/total + tail AC ok")
 
 # 8) covered notes: same-lane notes inside holds are filtered
 c = load_chart(f"{FILES}/6033.vos")
@@ -786,6 +797,9 @@ with tempfile.TemporaryDirectory() as d:
     g1.clear()                      # mutating the copy is safe
     assert len(idx.in_folder("")) == 2
     assert idx.by_path(os.path.join(lib, "6033.vos"))["level"] == 10
+    # scan is memory-only; cache file written on exit flush
+    assert not os.path.exists(cache)
+    idx.flush_cache()
     # warm rescan: nothing parsed, cache file untouched
     mtime = os.stat(cache).st_mtime_ns
     stats = idx.scan(lib)
@@ -1019,6 +1033,7 @@ with tempfile.TemporaryDirectory() as d:
         assert app.handle_key(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
             unicode="")) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "select" and app.cursor == pick
         assert app.list_visual == float(pick)
         assert app.list_visual_vel == 0.0
@@ -1043,6 +1058,7 @@ with tempfile.TemporaryDirectory() as d:
         assert app.handle_key(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
             unicode="")) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "select"
         assert app.list_visual == float(app.cursor)
         assert app.list_visual_vel == 0.0
@@ -1063,6 +1079,7 @@ with tempfile.TemporaryDirectory() as d:
             assert app.handle_key(pygame.event.Event(
                 pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
                 unicode="")) is True
+            app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         finally:
             app.folder_entries = _orig_folder_entries
         assert app.screen == "select"
@@ -1091,6 +1108,7 @@ with tempfile.TemporaryDirectory() as d:
         assert app.handle_key(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
             unicode="")) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "select"
         assert app.selected["path"] == _pick_path
         assert app.list_visual == float(app.cursor)
@@ -1104,6 +1122,7 @@ with tempfile.TemporaryDirectory() as d:
         assert app.handle_key(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
             unicode="")) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "select" and app.roulette is None
         assert app.selected["path"] == _target_path
         assert app.list_visual == float(app.cursor)
@@ -1153,6 +1172,7 @@ with tempfile.TemporaryDirectory() as d:
         ev = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE,
                                 mod=0, unicode="")
         assert app.handle_key(ev) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "detail"
         # play again (preload cache: instant), countdown expire,
         # BPM locked, scroll writes back
@@ -1182,6 +1202,7 @@ with tempfile.TemporaryDirectory() as d:
                 app.game.engine.seek(ns.note.t / app.game.speed)
                 app.game.press_lane(ns.note.lane)
         assert app.handle_key(ev) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.game.mode == "results"
         assert app.game.result["early"] is True
         # accuracy < 60% runs are not recorded (user rule
@@ -1193,7 +1214,22 @@ with tempfile.TemporaryDirectory() as d:
         assert len(board) == 0
         # results -> detail; quit key is F12, Esc never quits
         assert app.handle_key(ev) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "detail"
+        # Esc latch: one physical press = one level back.
+        # Held/repeat/queued Esc (no KEYUP between) must not
+        # cascade detail -> select -> menu; distinct presses do.
+        # no timed guard: distinct Esc right after entering
+        # detail acts immediately (latch alone prevents cascade)
+        for _ in range(5):
+            assert app.handle_key(ev) is True
+        assert app.screen == "select"      # only first press acted
+        app.handle_key_up(pygame.event.Event(
+            pygame.KEYUP, key=pygame.K_ESCAPE))
+        assert app.handle_key(ev) is True
+        assert app.screen == "menu"        # next distinct press
+        app.handle_key_up(pygame.event.Event(
+            pygame.KEYUP, key=pygame.K_ESCAPE))
         # favorites + recent
         app.screen = "select"
         app.refresh_entries()
@@ -1349,6 +1385,7 @@ with tempfile.TemporaryDirectory() as d:
         esc = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE,
                                  mod=0, unicode="")
         assert app.handle_key(esc) is True
+        app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "detail" and app.loading is None
         # rapid re-Enter adopts the same in-flight render
         assert app.start_play()
@@ -1362,9 +1399,9 @@ with tempfile.TemporaryDirectory() as d:
         assert app.game.mode in ("countdown", "play")
         assert app.game.chart.level == 10
         # back to detail; preload cache -> Enter is instant
-        app.handle_key(esc)              # end/countdown cancel
+        app.handle_key(esc); app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))  # end/countdown cancel
         if app.game.mode == "results":
-            app.handle_key(esc)
+            app.handle_key(esc); app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         assert app.screen == "detail"
         assert app.preload_ready()
         t0 = _time.perf_counter()
@@ -1468,7 +1505,7 @@ with tempfile.TemporaryDirectory() as d:
         assert app.focus == "search" and app.search == "lv6"
         app.handle_key(key(pygame.K_DOWN))
         assert app.focus == "search" and app.search == ""
-        app.handle_key(key(pygame.K_ESCAPE)); assert app.focus == "list"
+        app.handle_key(key(pygame.K_ESCAPE)); app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE)); assert app.focus == "list"
         assert app.screen == "select"
         # F11 fullscreen is global: one request per press from
         # menu/select/settings (main loop performs the actual
@@ -1521,8 +1558,11 @@ with tempfile.TemporaryDirectory() as d:
         for foc in ("folders", "search", "list"):
             app.set_focus(foc)
             renderer.draw_app(surf, app, 120, 240)
-        # recent filters: leaving search saved "lv6" earlier;
-        # Enter confirms + saves, empty query never saved
+        # recent filters are per-folder: wheel moved to another
+        # folder (no chips there); back at root, "lv6" chip is
+        # there. Enter confirms + saves, empty never saved
+        assert app.recent_filters == [], app.recent_filters
+        app.switch_folder("")
         assert app.recent_filters == ["lv6"], app.recent_filters
         app.set_focus("search")
         for ch in "author:zun":
@@ -1550,7 +1590,7 @@ with tempfile.TemporaryDirectory() as d:
         app.handle_key(key(pygame.K_DOWN))
         assert app.search == "draft"        # draft restored
         app.search = ""; app.refresh_entries()
-        app.handle_key(key(pygame.K_ESCAPE))
+        app.handle_key(key(pygame.K_ESCAPE)); app.handle_key_up(pygame.event.Event(pygame.KEYUP, key=pygame.K_ESCAPE))
         # chip click applies instantly + focus list; x removes;
         # right-click chip removes too
         renderer.draw_app(surf, app, 120, 240)
@@ -1573,7 +1613,7 @@ with tempfile.TemporaryDirectory() as d:
         # active (bold) long chip: label measured bold, so it
         # never overlaps the x remove mark; width is stable
         long_q = "author:verylongname bpm>140 lv:5-9"
-        library.push_recent_filter(app.settings, long_q)
+        library.push_recent_filter(app.settings, long_q, app.folder)
         app.search = long_q; app.refresh_entries()
         renderer.draw_app(surf, app, 120, 240)
         chip = next(r for r, a, d in app.click_regions
@@ -1601,7 +1641,7 @@ with tempfile.TemporaryDirectory() as d:
                        for i in range(30)]
         app.cursor = 10; app.list_visual = 10.0
         app.focus = "list"; app.search = ""
-        app.settings["recent_filters"] = ["lv6"]
+        app.settings["folder_recent_filters"] = {app.folder: ["lv6"]}
         renderer.draw_app(surf, app, 120, 240)
         srect = next(r for r, a, d in app.click_regions
                      if a == "search")
@@ -1616,14 +1656,15 @@ with tempfile.TemporaryDirectory() as d:
         assert app.search == "lv6" and app.focus == "list", \
             (app.search, app.focus)
         app.search = ""; app.refresh_entries()
-        app.settings["recent_filters"] = []
+        app.settings["folder_recent_filters"] = {}
         # dedupe move-to-front + cap at 20
         for q in ["a", "b", "c", "d", "e", "f", "g", "c", ""]:
-            library.push_recent_filter(app.settings, q)
+            library.push_recent_filter(app.settings, q, app.folder)
         assert app.recent_filters == ["c", "g", "f", "e", "d", "b", "a"]
-        app.settings["recent_filters"] = []
+        app.settings["folder_recent_filters"] = {}
         for i in range(25):
-            library.push_recent_filter(app.settings, f"q{i}")
+            library.push_recent_filter(
+                app.settings, f"q{i}", app.folder)
         assert app.recent_filters == [f"q{i}" for i in range(24, 4, -1)]
         assert len(app.recent_filters) == 20
     finally:
@@ -1664,11 +1705,22 @@ with tempfile.TemporaryDirectory() as d:
     library.save_settings(st, p)
     assert library.load_settings(p)["recent_filters"] == \
         ["author:zun", "lv:5-9"]
-    st["recent_filters"] = [" lv:10 ", "", "LV:10", 42, None,
-                            "a", "b", "c", "d", "e", "f"]
+    st["folder_recent_filters"] = {"@recent": [
+        " lv:10 ", "", "LV:10", 42, None,
+        "a", "b", "c", "d", "e", "f"], "junk": "nope", 7: ["x"]}
     library.save_settings(st, p)
-    assert library.load_settings(p)["recent_filters"] == \
-        ["lv:10", "a", "b", "c", "d", "e", "f"]
+    loaded = library.load_settings(p)
+    assert loaded["folder_recent_filters"] == \
+        {"@recent": ["lv:10", "a", "b", "c", "d", "e", "f"],
+         "7": ["x"]}   # JSON object keys are strings
+    # legacy global chips migrate to the Recent folder
+    st = library.load_settings(p)
+    st["folder_recent_filters"] = {}
+    st["recent_filters"] = ["old1", "old2"]
+    library.save_settings(st, p)
+    loaded = library.load_settings(p)
+    assert loaded["folder_recent_filters"] == \
+        {"@recent": ["old1", "old2"]}
 print("recent filters ok")
 # last filter persists across sessions; empty clears; junk -> ""
 with tempfile.TemporaryDirectory() as d:
@@ -2369,7 +2421,7 @@ _synth._ojn_gain_cache.clear()
 _fake_samples = {1: np.full((4800, 2), 2.0, dtype=np.float32),
                  2: np.full((4800, 2), 1.0, dtype=np.float32)}
 _real_decoded = _synth._ojn_decoded
-_synth._ojn_decoded = lambda chart, sr: _fake_samples
+_synth._ojn_decoded = lambda chart, sr, progress=None: _fake_samples
 try:
     _note = _types.SimpleNamespace(sample_id=2, vol=136, pan=15,
                                    t=0.0)
@@ -2424,7 +2476,9 @@ _rg.engine.seek(_rg.chart.duration / _rg.speed + 1)
 _rg.update()
 assert _rg.mode == "results", _rg.mode
 _recorded_counts = dict(_rg.counts)
-_saved = _lib.load_last_replay()
+# finish writes nothing to disk; replay lives in memory
+_saved = _rg.last_replay_data
+assert _saved and "replay" in _rg.dirty_stores
 assert _saved and _saved["inputs"], _saved
 assert _saved["title"] == _rg.chart.title
 _rg2 = Game(ClockEngine(), has_audio=False)
@@ -2439,6 +2493,148 @@ while _t < _rg2.chart.duration + 1.0 and _rg2.mode == "play":
 assert _rg2.mode == "results", _rg2.mode
 assert _rg2.counts == _recorded_counts, \
     (_rg2.counts, _recorded_counts)
-assert _lib.load_last_replay()["inputs"] == _saved["inputs"]
+assert _rg2.last_replay_data is None   # replay never overwrites
 print("last-play replay ok", _recorded_counts)
+
+import practice as _practice
+# memory-only state: finish/settings changes write nothing;
+# exit flush (App.flush_all) writes every dirty store
+with tempfile.TemporaryDirectory() as _d:
+    _st = _lib.load_settings(os.path.join(_d, "settings.json"))
+    _st["library_root"] = ""
+    _app2 = App(ClockEngine(), False, settings=_st,
+                scores={"songs": {}, "favorites": [], "recent": []},
+                index=_lib.LibraryIndex(os.path.join(_d, "index.json")))
+    _app2.settings["fps"] = 90
+    _app2.save_all()
+    _app2.game.stats = {"song": {"_plays": []}}
+    _app2.game.dirty_stores.add("stats")
+    _app2.game.last_replay_data = {"path": "x.vos", "title": "T",
+                                  "inputs": [[0.1, 0, 1]]}
+    _app2.game.dirty_stores.add("replay")
+    # nothing on disk yet (settings/scores go to the data dir,
+    # so check the env-redirected stats/replay paths + index)
+    assert not os.path.exists(os.path.join(_d, "index.json"))
+    _stats_path = os.environ["VOS_PRACTICE_STATS"]
+    _replay_path = os.environ["VOS_LAST_REPLAY"]
+    _before = {p: (os.path.getmtime(p) if os.path.exists(p) else None)
+               for p in (_stats_path, _replay_path)}
+    # settings/scores flush targets the real data dir: capture
+    _written = {}
+    _orig_ss, _orig_sc = _lib.save_settings, _lib.save_scores
+    _lib.save_settings = lambda s, p=None: _written.update(settings=s)
+    _lib.save_scores = lambda s, p=None: _written.update(scores=s)
+    try:
+        _app2.flush_all()
+    finally:
+        _lib.save_settings, _lib.save_scores = _orig_ss, _orig_sc
+    assert _written["settings"]["fps"] == 90
+    assert _written["scores"]["recent"] == []
+    assert _practice.load_stats(_stats_path) == {"song": {"_plays": []}}
+    assert _lib.load_last_replay()["title"] == "T"
+    assert not _app2.dirty_stores and not _app2.game.dirty_stores
+print("memory-only state + exit flush ok")
 print("ALL SMOKE TESTS PASSED (incl. library/app)")
+
+
+
+
+
+def test_per_folder_filter():
+    import library
+    st = {}
+    assert library.get_folder_filter(st, "@recent") == ""
+    library.set_folder_filter(st, "@recent", "lv:5")
+    library.set_folder_filter(st, "rock", "bpm>140")
+    library.set_folder_filter(st, "@fav", "dream")
+    assert library.get_folder_filter(st, "@recent") == "lv:5"
+    assert library.get_folder_filter(st, "rock") == "bpm>140"
+    assert library.get_folder_filter(st, "@fav") == "dream"
+    library.set_folder_filter(st, "rock", "")
+    assert library.get_folder_filter(st, "rock") == ""
+    assert "rock" not in st["folder_filters"]
+    print("per-folder filter ok")
+
+
+test_per_folder_filter()
+
+
+def test_per_folder_recent_filters():
+    import library
+    st = {}
+    library.push_recent_filter(st, "lv:5", "@recent")
+    library.push_recent_filter(st, "dream", "@fav")
+    library.push_recent_filter(st, "bpm>140", "rock")
+    library.push_recent_filter(st, "lv:9", "rock")
+    library.push_recent_filter(st, "bpm>140", "rock")  # to front
+    assert library.get_folder_recent_filters(st, "@recent") == ["lv:5"]
+    assert library.get_folder_recent_filters(st, "@fav") == ["dream"]
+    assert library.get_folder_recent_filters(st, "rock") == \
+        ["bpm>140", "lv:9"]
+    assert library.get_folder_recent_filters(st, "pop") == []
+    # removing affects only that folder
+    assert library.remove_recent_filter(st, "bpm>140", "rock")
+    assert not library.remove_recent_filter(st, "dream", "rock")
+    assert library.get_folder_recent_filters(st, "rock") == ["lv:9"]
+    assert library.get_folder_recent_filters(st, "@fav") == ["dream"]
+    # cap 20 per folder
+    for i in range(25):
+        library.push_recent_filter(st, f"q{i}", "pop")
+    assert len(library.get_folder_recent_filters(st, "pop")) == 20
+    assert library.get_folder_recent_filters(st, "@recent") == ["lv:5"]
+    print("per-folder recent filters ok")
+
+
+test_per_folder_recent_filters()
+
+# results -> detail transition: glass blur cached per accent (no
+# rebuild ping-pong), GC collected on results screen, preload
+# re-render debounced on detail return
+def test_results_to_detail_no_rebuild():
+    import gc as _gc
+    with tempfile.TemporaryDirectory() as _d:
+        _st = library.load_settings(os.path.join(_d, "s.json"))
+        _st["library_root"] = os.path.join(
+            os.path.dirname(__file__), "..", "songs")
+        _app = App(ClockEngine(), False, settings=_st,
+                   scores=library.load_scores(
+                       os.path.join(_d, "sc.json")),
+                   index=library.LibraryIndex(
+                       os.path.join(_d, "i.json")))
+        _demo = os.path.join(os.path.dirname(__file__), "..",
+                             "songs", "demo", "demo.vos")
+        _app.game.load(_demo)
+        _app.detail = {"path": _demo, "title": "t", "artist": "a",
+                       "level": 7, "duration": 25.0,
+                       "bpm_main": 120.0, "notes": 10,
+                       "density": [1] * 16}
+        _app.entries = [_app.detail]
+        _r = Renderer()
+        _dst = pygame.Surface((1080, 1920))
+        _app.screen = "detail"
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)
+        _cyan = _r._glass_blur
+        _app.screen = "game"
+        _app.game.mode = "results"
+        _app.game.result = {"score": 1, "accuracy": 0.5,
+                            "grade": "D", "max_combo": 1,
+                            "counts": {}, "completion": 1.0,
+                            "speed_pct": 100, "scroll": 1.0}
+        _gc.disable()           # as during play
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)   # summary up
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)   # GC collect here
+        assert _r._results_gc_for == id(_app.game.result)
+        _app._preload_at = 0.0
+        _app._to_detail_guarded()
+        assert _app.screen == "detail"
+        assert _app._preload_at > time.perf_counter(), \
+            "preload re-render not debounced on detail return"
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)
+        assert _r._glass_blur[0] == _cyan[0] and \
+            _r._glass_blur[1] is _cyan[1], \
+            "detail glass blur rebuilt after results"
+        _gc.enable()
+    print("results->detail transition ok")
+
+
+test_results_to_detail_no_rebuild()

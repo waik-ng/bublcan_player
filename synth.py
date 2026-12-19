@@ -159,7 +159,7 @@ class _ChannelAutomation:
         return gain, float(np.cos(angle)), float(np.sin(angle))
 
 
-def _time_stretch(buf, speed):
+def _time_stretch(buf, speed, progress=None):
     """WSOLA stretch: output length = len/speed, pitch
     preserved. Similarity search around the nominal input
     position keeps waveforms phase-aligned (plain overlap-add
@@ -192,6 +192,8 @@ def _time_stretch(buf, speed):
         norm[pos_out:pos_out + win] += window
         prev_end = nominal + hop
         pos_out += hop
+        if progress is not None and pos_out % (hop * 64) < hop:
+            progress(min(1.0, pos_out / max(1, out_len)))
     norm[norm < 1e-6] = 1.0
     out = (out[:out_len] / norm[:out_len, None]).astype(np.float32)
     # WSOLA overlap averaging drops loudness (~25% RMS at 70%
@@ -204,7 +206,8 @@ def _time_stretch(buf, speed):
     return out
 
 
-def render_osu(chart, speed=1.0, sample_rate=SAMPLE_RATE):
+def render_osu(chart, speed=1.0, sample_rate=SAMPLE_RATE,
+               progress=None):
     """Decode the mapset audio (ogg/mp3/wav) to PCM and stretch
     for BPM%. No keysounds: the audio is the full song."""
     import miniaudio
@@ -213,13 +216,22 @@ def render_osu(chart, speed=1.0, sample_rate=SAMPLE_RATE):
         output_format=miniaudio.SampleFormat.FLOAT32,
         nchannels=2, sample_rate=sample_rate)
     buf = np.frombuffer(dec.samples, dtype=np.float32).reshape(-1, 2).copy()
-    return _time_stretch(buf, speed)
+    if progress is not None:
+        progress(0.4)
+    if abs(speed - 1.0) < 1e-6:
+        if progress is not None:
+            progress(1.0)
+        return buf
+    return _time_stretch(
+        buf, speed,
+        progress=(lambda f: progress(0.4 + 0.6 * f))
+        if progress is not None else None)
 
 
 _ojn_sample_cache = {}
 
 
-def _ojn_decoded(chart, sample_rate):
+def _ojn_decoded(chart, sample_rate, progress=None):
     """{sample_id: stereo float32 PCM} decoded from the .ojm."""
     path = chart.ojm_path
     if path in _ojn_sample_cache:
@@ -227,7 +239,14 @@ def _ojn_decoded(chart, sample_rate):
     import miniaudio
     import ojnchart
     out = {}
-    for sid, (kind, raw) in ojnchart.load_samples(path).items():
+    # decrypt/read is the first chunk, PCM decode the rest
+    items = list(ojnchart.load_samples(
+        path,
+        progress=(lambda f: progress(0.35 * f))
+        if progress is not None else None).items())
+    for i, (sid, (kind, raw)) in enumerate(items):
+        if progress is not None and i % 16 == 0:
+            progress(0.35 + 0.65 * i / max(1, len(items)))
         # old OJM/OMC banks are mostly WAV samples; skipping
         # non-ogg here silently muted those songs entirely
         try:
@@ -239,6 +258,8 @@ def _ojn_decoded(chart, sample_rate):
         except Exception:
             pass
     _ojn_sample_cache[path] = out
+    if progress is not None:
+        progress(1.0)
     return out
 
 
@@ -262,7 +283,7 @@ def _ojn_note_gain(note):
     return (note.vol - 40) / 96.0 + 0.4
 
 
-def _ojn_backing_gain(chart, sample_rate):
+def _ojn_backing_gain(chart, sample_rate, progress=None):
     """Gain that peak-normalizes the full backing track to 0.89.
 
     Keysound clips must use this same gain (plus their per-note
@@ -280,7 +301,9 @@ def _ojn_backing_gain(chart, sample_rate):
     samples = _ojn_decoded(chart, sample_rate)
     buf = np.zeros((int((chart.duration + 1.5) * sample_rate), 2),
                    dtype=np.float32)
-    for t, sid, vol, pan in chart.bgm_events:
+    for i, (t, sid, vol, pan) in enumerate(chart.bgm_events):
+        if progress is not None and i % 64 == 0:
+            progress(i / max(1, len(chart.bgm_events)))
         clip = samples.get(sid)
         if clip is not None:
             _mix(buf, clip, int(t * sample_rate),
@@ -303,13 +326,21 @@ def _ojn_backing_gain(chart, sample_rate):
 
 
 def render_ojn(chart, speed=1.0, sample_rate=SAMPLE_RATE,
-               include_user=True, start_sec=0.0, end_sec=None):
-    samples = _ojn_decoded(chart, sample_rate)
+               include_user=True, start_sec=0.0, end_sec=None,
+               progress=None):
+    # measured on V3: sample decode dominates at 100% (~3.3s of
+    # ~3.7s), gain mix next; report decode 0-0.8, mix 0.8-1
+    samples = _ojn_decoded(
+        chart, sample_rate,
+        progress=(lambda f: progress(0.8 * f))
+        if progress is not None else None)
     if end_sec is None:
         end_sec = chart.duration + 1.5
     total = max(0.0, (end_sec - start_sec) / speed)
     buf = np.zeros((int(total * sample_rate), 2), dtype=np.float32)
-    for t, sid, vol, pan in chart.bgm_events:
+    for i, (t, sid, vol, pan) in enumerate(chart.bgm_events):
+        if progress is not None and i % 64 == 0:
+            progress(0.8 + 0.1 * i / max(1, len(chart.bgm_events)))
         clip = samples.get(sid)
         if clip is not None:
             _mix(buf, clip, int((t - start_sec) / speed
@@ -330,24 +361,35 @@ def render_ojn(chart, speed=1.0, sample_rate=SAMPLE_RATE,
                      pan=getattr(note, "pan", 7))
     # both modes share the backing gain the keysound clips use,
     # from the full track, not this window
-    buf *= _ojn_backing_gain(chart, sample_rate)
+    buf *= _ojn_backing_gain(
+        chart, sample_rate,
+        progress=(lambda f: progress(0.9 + 0.1 * f))
+        if progress is not None else None)
+    if progress is not None:
+        progress(1.0)
     return buf
 
 
 def render_ojn_speed(chart, speed=1.0, sample_rate=SAMPLE_RATE,
                      include_user=True, start_sec=0.0,
-                     end_sec=None):
+                     end_sec=None, progress=None):
     """Speed != 100%: mix at 100% then time-stretch the whole
     mix (WSOLA, pitch preserved). Placing raw sample chunks
     at scaled times left gaps/overlaps in chunked BGM."""
     if abs(speed - 1.0) < 1e-9:
         return render_ojn(chart, 1.0, sample_rate, include_user,
-                          start_sec, end_sec)
-    buf = render_ojn(chart, 1.0, sample_rate, include_user,
-                     start_sec, end_sec)
+                          start_sec, end_sec, progress=progress)
+    # measured on V3 at 70%: decode+mix ~3.7s, stretch ~7.6s
+    buf = render_ojn(
+        chart, 1.0, sample_rate, include_user, start_sec, end_sec,
+        progress=(lambda f: progress(0.35 * f))
+        if progress is not None else None)
     # no re-normalize after stretching: the backing gain must
     # stay the one the (unstretched) keysound clips use
-    return _time_stretch(buf, speed)
+    return _time_stretch(
+        buf, speed,
+        progress=(lambda f: progress(0.35 + 0.65 * f))
+        if progress is not None else None)
 
 
 def render(chart, speed: float = 1.0, sample_rate: int = SAMPLE_RATE,
@@ -363,9 +405,11 @@ def render(chart, speed: float = 1.0, sample_rate: int = SAMPLE_RATE,
     if getattr(chart, "source_type", None) == 5:
         return render_ojn_speed(chart, speed, sample_rate,
                                 include_user,
-                          start_sec, end_sec)
+                                start_sec, end_sec,
+                                progress=progress)
     if getattr(chart, "source_type", None) == 4:
-        buf = render_osu(chart, speed, sample_rate)
+        buf = render_osu(chart, speed, sample_rate,
+                         progress=progress)
         a = int(start_sec / speed * sample_rate)
         b = int(end_sec / speed * sample_rate) if end_sec else len(buf)
         return buf[a:b]
@@ -458,7 +502,9 @@ def render_keysound_clips(chart, speed: float = 1.0,
         samples = _ojn_decoded(chart, sr)
         gain = _ojn_backing_gain(chart, sr)
         clips, by_key = {}, {}
-        for n in chart.user_notes:
+        for i, n in enumerate(chart.user_notes):
+            if progress is not None and i % 128 == 0:
+                progress(i / max(1, len(chart.user_notes)))
             sid = getattr(n, "sample_id", 0)
             if sid not in samples:
                 continue
@@ -474,6 +520,8 @@ def render_keysound_clips(chart, speed: float = 1.0,
                                        dtype=np.float32)
                 by_key[key] = clip
             clips[id(n)] = clip
+        if progress is not None:
+            progress(1.0)
         return clips
     automation = _ChannelAutomation(chart.cc_events)
     if cache is None:

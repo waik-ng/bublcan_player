@@ -60,8 +60,9 @@ play but remain audible in the backing track.
   the default on startup), with incremental indexing and lazy
   detail loading, so libraries of thousands of songs stay fast.
 - Search syntax: `lv:5-9`, `author:zun`, `bpm>140`, `id>5000`,
-  `diff:hx`, plus plain keywords, combinable. Recent filters are
-  kept as clickable chips; the last filter is restored on launch.
+  `diff:hx`, plus plain keywords, combinable. Each folder remembers
+  its own filter and recent-filter chips; the filter is restored
+  on launch.
 - F6 random within the current folder+filter (roulette animation),
   F5 favorite, audio preview of the densest 8 seconds on selection.
 - Per-song, per-speed leaderboard (top 10) with S–D grades and a

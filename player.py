@@ -49,7 +49,7 @@ LANE_KEYS = [pygame.K_w, pygame.K_e, pygame.K_r, pygame.K_SPACE,
              pygame.K_u, pygame.K_i, pygame.K_o]
 LANE_LABELS = ["W", "E", "R", "SPC", "U", "I", "O"]
 # O2Jam-style beam colors, three only: blue, white, gold (center)
-BUILD = "2026-12-18 11:24"
+BUILD = "2026-12-19 09:42"
 # Debug logging (first-note hitch diagnosis, 2026-12-18; kept, default off).
 # NOT for repo release: enabled only via BUBLCAN_DEBUG_LOG=1 env or
 # --debug-log flag; default off with a single flag check overhead.
@@ -570,6 +570,10 @@ class Game:
         self.countdown_total = 3.0
         self.chart_path = None      # path of loaded chart (replay)
         self.replay_mode = False    # playing back last_replay
+        self.last_replay_data = None  # freshest formal-play replay
+        # JSON state lives in memory during runtime; dirty stores
+        # are written only on clean exit (App.flush_all)
+        self.dirty_stores = set()
         self._replay_inputs = []    # recorded [t, lane, 1/0]
         self._replay_playback = None  # (inputs, next_index)
         self._judge_pos = None      # replay: exact recorded time
@@ -930,8 +934,9 @@ class Game:
         # cut leftover keysound/uh-oh tail with a 30ms fade so
         # results don't ring over the previous song (user report)
         self.engine.fade_voices()
+        _stats_dirty = False
         if not self.replay_mode:
-            self._flush_section_results()
+            _stats_dirty = self._flush_section_results(save=False)
         _acc_entry = library.make_score_entry(
             self.counts, self.total_notes, self.max_combo,
             self.scroll, 1.0)
@@ -941,15 +946,16 @@ class Game:
             practice.record_play(
                 self.stats, self.chart.song_key, self._run_events,
                 speed_pct=int(round(self.speed * 100)))
-            try:
-                if not self.demo_sandbox:
-                    practice.save_stats(self.stats)
-            except OSError:
-                pass
-        completion = (max(0.0, min(1.0, self.pos / self.chart.duration))
-                      if self.chart.duration else 1.0)
-        if not early:
-            completion = 1.0
+            _stats_dirty = True
+        if _stats_dirty and not self.demo_sandbox:
+            self.dirty_stores.add("stats")
+        # completion is judged/total judgments, not pos/duration:
+        # Esc-ending in the tail after the last note (common habit)
+        # still counts as complete (and AC-eligible), while a
+        # mid-song Esc leaves unjudged notes -> completion < 1.
+        _total = self.total_notes
+        completion = (min(1.0, sum(self.counts.values()) / _total)
+                      if _total else 1.0)
         entry = library.make_score_entry(
             self.counts, self.total_notes, self.max_combo,
             self.scroll, completion)
@@ -959,13 +965,12 @@ class Game:
                            replay=self.replay_mode)
         # last-play replay: formal runs only (early Esc end keeps
         # whatever was played); replay playback never overwrites
+        self.last_replay_data = None
         if (not self.replay_mode and not self.demo_auto
                 and not self.demo_sandbox
                 and self.loop_section is None and self.chart_path):
-            try:
-                library.save_last_replay(self.replay_data())
-            except OSError:
-                pass
+            self.last_replay_data = self.replay_data()
+            self.dirty_stores.add("replay")
         self.mode = "results"
         if self.on_finish:
             self.on_finish(self.result)
@@ -1014,11 +1019,8 @@ class Game:
             return
         practice.save_trim(self.stats, self.chart.song_key,
                            *self.learn_trim)
-        try:
-            if not self.demo_sandbox:
-                practice.save_stats(self.stats)
-        except OSError:
-            pass
+        if not self.demo_sandbox:
+            self.dirty_stores.add("stats")
 
     @property
     def learn_preview_pos(self):
@@ -1604,18 +1606,21 @@ class Game:
                 or (self.engine.playing and pos > self.chart.duration + 0.8)):
             self.finish_run(early=False)
 
-    def _flush_section_results(self):
+    def _flush_section_results(self, save=True):
+        """Fold section results into stats; returns True if any.
+        finish_run passes save=False and writes stats once."""
         if not self.chart:
-            return
+            return False
+        had = bool(self.section_results)
         for idx, (hits, misses) in self.section_results.items():
             if idx < 0:
                 continue    # trim practice: no legacy section entry
             practice.record_section_result(
                 self.stats, self.chart.song_key, idx, hits, misses)
-        if self.section_results:
-            if not self.demo_sandbox:
-                practice.save_stats(self.stats)
+        if had and save and not self.demo_sandbox:
+            self.dirty_stores.add("stats")
         self.section_results = {}
+        return had
 
     def accuracy(self):
         judged = sum(self.counts.values())
@@ -1938,6 +1943,11 @@ class Renderer:
         self.bubble_size_pct = 100  # settings, live-synced
         self.bg_style = BG_STYLE
         self._glass_blur = None     # (bg_key, blurred surface)
+        # per-accent blur cache: results (default accent) ->
+        # detail (cyan) used to rebuild the 1080x720 blur and
+        # drop every tinted variant on each switch, which was
+        # most of the first detail frame's extra cost
+        self._glass_blurs = {}      # bg_key -> blurred surface
         self._glass_variants = {}   # (bg_key, fill, alpha) -> surf
         self._glass_mask_cache = {}
         self._glass_shadow_cache = {}
@@ -3030,10 +3040,14 @@ class Renderer:
             self._app_bg_cache[key] = img
         if glass:
             self._glass_accent = accent
-            if self._glass_blur is None or \
-                    self._glass_blur[0] != key:
-                self._glass_blur = (key, self._blur_bg(img, w, h))
-                self._glass_variants.clear()
+            blurred = self._glass_blurs.get(key)
+            if blurred is None:
+                if len(self._glass_blurs) > 8:
+                    self._glass_blurs.clear()
+                    self._glass_variants.clear()
+                blurred = self._blur_bg(img, w, h)
+                self._glass_blurs[key] = blurred
+            self._glass_blur = (key, blurred)
         elif key not in self._native_glass:
             if len(self._native_glass) > 4:
                 self._native_glass.clear()
@@ -3144,6 +3158,13 @@ class Renderer:
             for lane in range(7):
                 self._key_cap(lane, True, 53, 46)
                 self._key_cap(lane, False, 53, 46)
+            # results screen fonts (grade 150 / score 56 / ...)
+            # so the first results frame has no font-cache miss
+            for size, bold in ((150, True), (56, True), (40, True),
+                               (24, True), (24, False), (21, False),
+                               (19, False)):
+                self.font(size, bold).render("S 0123456789", True,
+                                             TEXT)
             # first-hit path: effects, judgment, combo, panel
             scratch = pygame.Surface(
                 (max(2, round(1080 * k)), max(2, round(720 * k))),
@@ -3183,6 +3204,22 @@ class Renderer:
             import gc as _gc
             _gc.collect()
             _gc.disable()   # no GC pauses during play
+        if app.screen == "game" and app.game.mode == "results":
+            # GC was disabled for the whole song; collect the
+            # accumulated garbage here, once the summary is
+            # already on screen (second results frame), instead
+            # of leaving it for the first detail frame after Esc
+            # (full collect over the stats/scores graph measured
+            # ~100ms with 300 recorded songs)
+            import gc as _gc
+            rid = id(app.game.result)
+            if getattr(self, "_results_gc_for", None) != rid:
+                if getattr(self, "_results_gc_seen", None) == rid:
+                    self._results_gc_for = rid
+                    if not _gc.isenabled():
+                        _gc.collect()
+                else:
+                    self._results_gc_seen = rid
         if app.screen != "game":
             import gc as _gc
             if not _gc.isenabled():
@@ -3334,7 +3371,7 @@ class Renderer:
             _x += self._text(surf, _ch, _x, 118, 60,
                              _bubble[_i % 4], True)
         _x += self._text(surf, " Player", _x, 118, 60, TEXT, True)
-        self._text(surf, "v1.0.1", _x + 14, 152, 20, DIM, True)
+        self._text(surf, "v1.1.0", _x + 14, 152, 20, DIM, True)
         root = (app.settings.get("library_root") or "(not set)").replace("\\", "/")
         self._text(surf, f"Library: {root}", 62, 286, 18, DIM, max_w=440)
         _n = len(app.index.entries)
@@ -3789,7 +3826,7 @@ class Renderer:
              "locked once the song starts"),
             (f"Scroll         <  x{fmt_scroll(app.detail_scroll)}  >",
              "auto: inverse effective BPM (Shift+F5 resets)" if
-             app.detail_scroll_auto else "remembered for this speed"),
+             app.detail_scroll_auto else "remembered for this speed · Shift+F5 resets to auto"),
             ("▶  Start",
              "Enter · audio ready" if app.preload_ready()
              else "Enter · preparing audio in background"),
@@ -3979,7 +4016,9 @@ class Renderer:
         card = pygame.Rect(w // 2 - 380, 44, 760, h - 110)
         self._card(surf, card, PANEL, PANEL_BORDER, alpha=124)
         r = game.result or {}
-        self._text(surf, "RESULTS" + (" (ended early)" if r.get("early")
+        self._text(surf, "RESULTS" + (" (ended early)"
+                                      if r.get("early")
+                                      and r.get("completion", 1) < 0.999
                                       else ""), w // 2, 70, 40, TEXT,
                    True, align="center")
         if app.detail:
@@ -5159,6 +5198,7 @@ class App:
         self.demo_at = 0.0
         self.demo_queue = []        # (time, callable) UI steps
         self.menu_cursor = 0
+        self.dirty_stores = set()   # written on exit only
         self.last_replay = library.load_last_replay()
         self.message = ""
         self.message_until = 0.0
@@ -5166,12 +5206,18 @@ class App:
         self.folder = "@recent"
         self.folder_cursor = 1      # Recent (after Favorites)
         self.focus = "list"          # folders | search | list
-        # restore the active filter from last session (applied
-        # in whatever folder is current; folder itself is not
-        # persisted)
-        self.search = library.normalize_last_filter(
-            self.settings.get("last_filter"))
-        self.settings["last_filter"] = self.search
+        # each folder remembers its own filter; restore the
+        # default folder's (legacy last_filter migrates to it)
+        self.settings["folder_filters"] = \
+            library.normalize_folder_filters(
+                self.settings.get("folder_filters"))
+        self.search = library.get_folder_filter(
+            self.settings, self.folder)
+        if not self.search:
+            self.search = library.normalize_last_filter(
+                self.settings.get("last_filter"))
+        library.set_folder_filter(self.settings, self.folder,
+                                  self.search)
         self.search_caret = len(self.search)
         self.search_anchor = None   # selection anchor (None = none)
         self._search_click_at = 0.0
@@ -5179,9 +5225,18 @@ class App:
         # index into recent_filters (None = editing own draft)
         self._search_history_index = None
         self._search_history_draft = ""
-        self.settings["recent_filters"] = \
-            library.normalize_recent_filters(
+        self.settings["folder_recent_filters"] = \
+            library.normalize_folder_recent_filters(
+                self.settings.get("folder_recent_filters"))
+        if not self.settings["folder_recent_filters"]:
+            legacy = library.normalize_recent_filters(
                 self.settings.get("recent_filters"))
+            if legacy:
+                self.settings["folder_recent_filters"] = \
+                    {"@recent": legacy}
+        self.settings["recent_filters"] = \
+            self.settings["folder_recent_filters"].get(
+                "@recent", [])
         self.entries = []
         self.cursor = 0
         # animated (fractional) cursor positions for smooth list
@@ -5273,10 +5328,24 @@ class App:
         self.message_until = time.perf_counter() + seconds
 
     def _to_detail_guarded(self):
-        """Return to detail swallowing Esc for 0.5 s, so a queued
-        or double Esc cannot cascade detail -> select -> menu."""
+        """Return to detail: flush queued Esc presses. The Esc
+        latch (one physical press = one level back, release to
+        re-arm) prevents cascading, so no timed guard is needed
+        and the next Esc works immediately."""
+        try:
+            queued = pygame.event.get(pygame.KEYDOWN)
+            for ev in queued:
+                if ev.key not in (pygame.K_ESCAPE,
+                                  self.binding("end_song")):
+                    pygame.event.post(ev)
+        except Exception:
+            pass
         self.screen = "detail"
-        self._esc_guard_until = time.perf_counter() + 0.5
+        # same dwell debounce as open_detail: if the load key
+        # changed during play (keysound toggled), the background
+        # re-render otherwise starts on the very first detail
+        # frame and fights it for the GIL
+        self._preload_at = time.perf_counter() + 0.25
 
     def refresh_last_replay(self):
         self.last_replay = library.load_last_replay()
@@ -5304,15 +5373,42 @@ class App:
         return True
 
     def save_all(self):
+        """Mark state dirty; nothing touches disk during runtime.
+        All JSON stores are written once on clean exit."""
         if self.demo_sandbox:
             return
-        library.set_last_filter(self.settings, self.search)
-        try:
-            library.save_settings(self.settings)
-            library.save_scores(self.scores)
-            self.index.flush_cache()
-        except Exception:
-            pass
+        self._remember_filter()
+        self.dirty_stores.update(("settings", "scores", "index"))
+
+    def flush_all(self):
+        """Clean-exit write of every dirty store (F12 / window
+        close / menu Quit all funnel through main's exit)."""
+        if self.demo_sandbox:
+            return
+        self._remember_filter()
+        self.dirty_stores.update(("settings", "scores", "index"))
+        jobs = [
+            ("settings",
+             lambda: library.save_settings(self.settings)),
+            ("scores", lambda: library.save_scores(self.scores)),
+            ("index", self.index.flush_cache),
+            ("stats", lambda: practice.save_stats(self.game.stats)),
+            ("replay", lambda: library.save_last_replay(
+                self.game.last_replay_data or self.last_replay)),
+        ]
+        dirty = self.dirty_stores | self.game.dirty_stores
+        for name, write in jobs:
+            if name not in dirty:
+                continue
+            if name == "replay" and not (
+                    self.game.last_replay_data or self.last_replay):
+                continue
+            try:
+                write()
+            except Exception as e:
+                dlog(f"exit save failed {name}: {e!r}")
+        self.dirty_stores.clear()
+        self.game.dirty_stores.clear()
 
     # --------------------------------------------------------- scan
     def start_scan(self):
@@ -5791,7 +5887,12 @@ class App:
             self.save_all()
 
     def _record_finish(self, result):
-        self.refresh_last_replay()
+        # replay lives in memory until exit: take the fresh dict
+        # from the game instead of re-reading the stale file
+        if self.game.last_replay_data is not None:
+            self.last_replay = self.game.last_replay_data
+        else:
+            self.refresh_last_replay()
         if result.get("replay"):
             return          # replay never writes the leaderboard
         if self.detail is None or result.get("accuracy", 0) < 0.60:
@@ -5948,8 +6049,29 @@ class App:
     # ------------------------------------------- select focus / hold
     @property
     def recent_filters(self):
-        return library.normalize_recent_filters(
-            self.settings.get("recent_filters"))
+        # chips belong to the current folder
+        return library.get_folder_recent_filters(
+            self.settings, self.folder)
+
+    def _remember_filter(self):
+        if library.set_folder_filter(self.settings, self.folder,
+                                     self.search):
+            self.dirty_stores.add("settings")
+
+    def switch_folder(self, folder):
+        """Switch folder, restoring its own remembered filter."""
+        if folder == self.folder:
+            return
+        self._remember_filter()
+        self.folder = folder
+        self.search = library.get_folder_filter(
+            self.settings, folder)
+        self.search_caret = len(self.search)
+        self.search_anchor = None
+        self._search_history_index = None
+        library.set_last_filter(self.settings, self.search)
+        self._stop_preview()
+        self.refresh_entries()
 
     def _remember_search(self, query=None):
         """Save a confirmed filter to recents (persisted).
@@ -5960,14 +6082,12 @@ class App:
         confirmed. Empty queries are never saved.
         """
         query = self.search if query is None else query
-        changed = library.push_recent_filter(self.settings, query)
-        changed = library.set_last_filter(
-            self.settings, query) or changed
+        changed = library.push_recent_filter(
+            self.settings, query, self.folder)
+        changed = library.set_folder_filter(
+            self.settings, self.folder, query) or changed
         if changed:
-            try:
-                library.save_settings(self.settings)
-            except Exception:
-                pass
+            self.dirty_stores.add("settings")
 
     def apply_recent_filter(self, query):
         """Chip click: apply a recent filter, focus the song list."""
@@ -5979,11 +6099,9 @@ class App:
         self.set_focus("list")
 
     def remove_recent_filter(self, query):
-        if library.remove_recent_filter(self.settings, query):
-            try:
-                library.save_settings(self.settings)
-            except Exception:
-                pass
+        if library.remove_recent_filter(
+                self.settings, query, self.folder):
+            self.dirty_stores.add("settings")
         self._search_history_index = None
 
     def cycle_search_history(self, step):
@@ -6014,7 +6132,7 @@ class App:
             self._search_history_index = index
             self.search = recents[index]
         self.search_caret = len(self.search)
-        library.set_last_filter(self.settings, self.search)
+        self._remember_filter()
         self.refresh_entries()
 
     def set_focus(self, focus):
@@ -6042,6 +6160,9 @@ class App:
                           "last": now, "accum": 0.0}
 
     def handle_key_up(self, event):
+        if event.key == pygame.K_ESCAPE or \
+                event.key == self.binding("end_song"):
+            self._esc_latched = False
         if self._nav_hold and event.key == self._nav_hold["key"]:
             self._nav_hold = None
 
@@ -6218,6 +6339,16 @@ class App:
                 pygame.K_LEFT, pygame.K_RIGHT, pygame.K_BACKSPACE,
                 pygame.K_DELETE, pygame.K_UP, pygame.K_DOWN):
             return True
+        # One physical Esc press = exactly one level back. Latch
+        # on the first Esc KEYDOWN and ignore further Esc KEYDOWNs
+        # (key repeat, queued events) until the key is released
+        # (handle_key_up). Without this, how far Esc cascaded
+        # (results -> detail -> select -> menu) depended on how
+        # long the key happened to be held.
+        if key == pygame.K_ESCAPE or key == self.binding("end_song"):
+            if getattr(self, "_esc_latched", False):
+                return True
+            self._esc_latched = True
         if self.rebinding is not None:
             return self._handle_rebind(event)
         # Shift+quit-key does nothing (open-file shortcut removed);
@@ -6305,7 +6436,7 @@ class App:
         self.search_caret = a
         self.search_anchor = None
         self._search_history_index = None
-        library.set_last_filter(self.settings, self.search)
+        self._remember_filter()
         self.refresh_entries()
         return True
 
@@ -6388,7 +6519,7 @@ class App:
                     self.search = self.search[:c - 1] + self.search[c:]
                     self.search_caret -= 1
                     self._search_history_index = None
-                    library.set_last_filter(self.settings, self.search)
+                    self._remember_filter()
                     self.refresh_entries()
             elif key == pygame.K_DELETE:
                 c = self.search_caret
@@ -6397,7 +6528,7 @@ class App:
                 elif c < len(self.search):
                     self.search = self.search[:c] + self.search[c + 1:]
                     self._search_history_index = None
-                    library.set_last_filter(self.settings, self.search)
+                    self._remember_filter()
                     self.refresh_entries()
             elif event.unicode and event.unicode.isprintable() \
                     and not mod & (pygame.KMOD_CTRL | pygame.KMOD_ALT):
@@ -6408,7 +6539,7 @@ class App:
                 self.search_caret += len(event.unicode)
                 self.search_anchor = None
                 self._search_history_index = None
-                library.set_last_filter(self.settings, self.search)
+                self._remember_filter()
                 self.refresh_entries()
             return True
         if key == pygame.K_ESCAPE:
@@ -6476,17 +6607,12 @@ class App:
                                         self.folder_cursor + delta))
         if self.folder_cursor != old:
             self.play_ui_tick()
-        self.folder = items[self.folder_cursor][0]
-        self._stop_preview()
-        self.refresh_entries()
+        self.switch_folder(items[self.folder_cursor][0])
 
     def _key_detail(self, event):
         key = event.key
         mod = getattr(event, "mod", 0) or 0
         if key == pygame.K_ESCAPE:
-            if time.perf_counter() < getattr(
-                    self, "_esc_guard_until", 0):
-                return True  # swallow queued/repeat Esc
             self.screen = "select"
             self.refresh_entries(
                 keep_cursor=True,
@@ -6873,10 +6999,8 @@ class App:
             if data != self.folder_cursor:
                 self.play_ui_tick()
             self.folder_cursor = data
-            self.folder = self.folder_items()[data][0]
             self.set_focus("folders")
-            self._stop_preview()
-            self.refresh_entries()
+            self.switch_folder(self.folder_items()[data][0])
         elif action == "song":
             if data == self.cursor and self.selected:
                 self.open_detail(self.selected)
@@ -7202,7 +7326,7 @@ def main(argv=None):
                      f"update={_dbg_update*1000:.1f}ms "
                      f"draw+flip={_dbg_draw*1000:.1f}ms fps={fps:.0f}")
     app._scan_cancel = True
-    app.save_all()
+    app.flush_all()   # clean exit: write every dirty JSON store
     if isinstance(engine, SoundDeviceEngine):
         engine.close()
     pygame.quit()

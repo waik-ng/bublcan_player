@@ -87,9 +87,22 @@ def load_stats(path: str = None) -> dict:
 def save_stats(stats: dict, path: str = None) -> None:
     path = path or default_stats_path()
     tmp = path + ".tmp"
+    # compact: indent=1 exploded nested [tt, code] event lists
+    # (44MB / ~4s per write at 300 recorded songs, twice per
+    # finish) -- dumps() also uses the C encoder
+    text = json.dumps(stats, ensure_ascii=False,
+                      separators=(",", ":"))
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(stats, f, ensure_ascii=False, indent=1)
+        f.write(text)
     os.replace(tmp, path)
+
+
+
+def _cow_song(stats: dict, song_key: str) -> dict:
+    # copy-on-write per song entry
+    song = dict(stats.get(song_key, {}))
+    stats[song_key] = song
+    return song
 
 
 def record_section_result(stats: dict, song_key: str, section_idx: int,
@@ -97,10 +110,11 @@ def record_section_result(stats: dict, song_key: str, section_idx: int,
     """Fold one section play into the stats; returns the section entry."""
     if hits + misses == 0:
         return {}
-    song = stats.setdefault(song_key, {})
-    entry = song.setdefault(str(section_idx), {
+    song = _cow_song(stats, song_key)
+    entry = dict(song.get(str(section_idx), {
         "attempts": 0, "hits": 0, "misses": 0,
-        "last_accuracy": None, "best_accuracy": None, "updated": None})
+        "last_accuracy": None, "best_accuracy": None, "updated": None}))
+    song[str(section_idx)] = entry
     entry["attempts"] += 1
     entry["hits"] += hits
     entry["misses"] += misses
@@ -170,8 +184,9 @@ def record_play(stats: dict, song_key: str, events: list,
                 speed_pct=None) -> dict:
     """Append one finished/ended play's judgment events
     ([tt, code] pairs), keeping only the last few plays."""
-    song = stats.setdefault(song_key, {})
-    plays = song.setdefault("_plays", [])
+    song = _cow_song(stats, song_key)
+    plays = list(song.get("_plays", []))
+    song["_plays"] = plays
     plays.append({
         "date": time.strftime("%Y-%m-%d %H:%M"),
         "speed_pct": speed_pct,
@@ -241,8 +256,8 @@ def set_trim_anchor(start_bar: int, end_bar: int, anchor: int,
 
 def save_trim(stats: dict, song_key: str, start_bar: int,
               end_bar: int) -> None:
-    stats.setdefault(song_key, {})["_trim"] = [int(start_bar),
-                                               int(end_bar)]
+    _cow_song(stats, song_key)["_trim"] = [int(start_bar),
+                                           int(end_bar)]
 
 
 def saved_trim(stats: dict, song_key: str, total_bars: int):
