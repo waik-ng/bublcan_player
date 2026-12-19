@@ -62,7 +62,9 @@ class GameplayDraw:
         # any window size (was: scaled label downscaled into a
         # logical cap, then the cap smoothscaled back up)
         k = getattr(self, "ui_scale", 1.0)
-        key = (lane, held, lane_w, cap_h, k)
+        # label in key: rebinding in Settings must not serve the
+        # cached cap with the old key name
+        key = (lane, held, lane_w, cap_h, k, LANE_LABELS[lane])
         cap = self._cap_cache.get(key)
         if cap is not None:
             return cap

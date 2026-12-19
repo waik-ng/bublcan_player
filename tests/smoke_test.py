@@ -318,6 +318,18 @@ _sy = _jy + 16 + 12
 assert screen.get_at((_sx, _sy))[:3] == _cap.get_at((8, 12))[:3], (
     screen.get_at((_sx, _sy)), _cap.get_at((8, 12)))
 print("broken hold through line under keys ok")
+# key cap label follows rebinding (cache key includes the label)
+import common as _common
+_cap_a = renderer._key_cap(0, False, _lw, 46)
+_old_label = _common.LANE_LABELS[0]
+_common.LANE_LABELS[0] = "Z"
+_cap_b = renderer._key_cap(0, False, _lw, 46)
+_common.LANE_LABELS[0] = _old_label
+_sa = _cap_a.surf if hasattr(_cap_a, "surf") else _cap_a
+_sb = _cap_b.surf if hasattr(_cap_b, "surf") else _cap_b
+assert pygame.image.tostring(_sa, "RGBA") != \
+    pygame.image.tostring(_sb, "RGBA")
+print("key cap rebind label ok")
 # tap notes span the full lane width (1px inset, 2px seam)
 assert renderer._note_img(0, "live", _lw - 2).get_width() == _lw - 2
 # legacy persisted counts: BREAK folds into BAD, missing keys fill 0
