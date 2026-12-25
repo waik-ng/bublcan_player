@@ -171,8 +171,14 @@ class Game:
         self._clips = prep["clips"]
         self._clips_speed = round(self.speed, 2) if self.keysound \
             else None
-        self._template_cache = prep["template_cache"]
+        # template cache only speeds up the initial render;
+        # retaining it pins 60-80 MB of mono waves per .vos
+        # song for a possible keysound toggle (which simply
+        # regenerates templates on demand via _render)
+        self._template_cache = {}
         self._template_speed = round(self.speed, 2)
+        if isinstance(prep.get("template_cache"), dict):
+            prep["template_cache"].clear()
         self._reset_run()
         self.note_states = [NoteState(n) for n in self.chart.user_notes]
         self._user_times = [n.t for n in self.chart.user_notes]
@@ -220,7 +226,35 @@ class Game:
             self._clips = synth.render_keysound_clips(
                 self.chart, speed, cache=self._template_cache)
             self._clips_speed = round(speed, 2)
-        return self._render_cache[key]
+        # keep only the current buffer: every speed/keysound
+        # variant retained was another ~60 MB pinned per song
+        buf = self._render_cache[key]
+        self._render_cache = {key: buf}
+        self._template_cache = {}
+        return buf
+
+    def release_song(self):
+        """Drop the loaded chart + rendered audio (back at
+        select/menu). Without this the last song's backing +
+        clips (hundreds of MB) stay pinned and overlap the
+        next song's render, ratcheting RSS up per song."""
+        self.chart = None
+        self.sections = []
+        self.note_states = []
+        self._render_cache = {}
+        self._clips = {}
+        self._clips_speed = None
+        self._empty_clips = {}
+        self._learn_preview_cache = {}
+        self._learn_stats_cache = None
+        self._template_cache = {}
+        self.loop_section = None
+        self.mode = "empty"
+        try:
+            self.engine.clear_voices()
+            self.engine.drop_buffer()
+        except Exception:
+            pass
 
     def toggle_keysound(self):
         if not self.chart:

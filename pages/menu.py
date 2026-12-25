@@ -32,7 +32,7 @@ class MenuDraw:
         # recolors + underlines it and shows a hand cursor;
         # click region is in logical coords like every other
         # region, so content scaling/mouse mapping just works
-        _vw = self.font(20, True).render("v1.1.0", True, DIM).get_width()
+        _vw = self.font(20, True).render("v1.1.1", True, DIM).get_width()
         _vrect = pygame.Rect(_x + 10, 148, _vw + 8, 30)
         try:
             _mpos = _mouse_content_pos(
@@ -48,7 +48,7 @@ class MenuDraw:
         except Exception:
             pass
         _vcolor = (0, 140, 255) if _hover else DIM
-        self._text(surf, "v1.1.0", _x + 14, 152, 20, _vcolor, True)
+        self._text(surf, "v1.1.1", _x + 14, 152, 20, _vcolor, True)
         if _hover:
             pygame.draw.line(surf, _vcolor, (_x + 14, 176),
                              (_x + 14 + _vw, 176), 2)

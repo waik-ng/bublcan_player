@@ -173,6 +173,9 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
             s.get("judge_perfect_ms", 40), s.get("judge_great_ms", 80),
             s.get("judge_good_ms", 140))
         self.game.keysound = bool(s.get("keysound", True))
+        synth.set_sample_cache_mb(
+            library.normalize_sample_cache_mb(
+                s.get("sample_cache_mb", 1024)))
         self.game.ui_sounds = bool(s.get("ui_sounds", True))
 
     def scroll_step(self):
@@ -426,6 +429,15 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
 
     def update(self, pressed=None):
         now = time.perf_counter()
+        # back at select/menu: release the last song's rendered
+        # audio (backing + clips can be hundreds of MB) instead
+        # of pinning it until the next song's render overlaps it
+        if self.screen in ("select", "menu") \
+                and self.loading is None:
+            if self._prepared is not None:
+                self._prepared = None
+            if self.game.chart is not None:
+                self.game.release_song()
         self._demo_step(now)
         self._animate_select(now, pressed)
         with self._pending_lock:

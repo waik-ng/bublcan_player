@@ -14,7 +14,7 @@ LANE_KEYS = [pygame.K_w, pygame.K_e, pygame.K_r, pygame.K_SPACE,
              pygame.K_u, pygame.K_i, pygame.K_o]
 LANE_LABELS = ["W", "E", "R", "SPC", "U", "I", "O"]
 # O2Jam-style beam colors, three only: blue, white, gold (center)
-BUILD = "2026-12-19 13:40"
+BUILD = "2026-12-24 22:00"
 # Debug logging (first-note hitch diagnosis, 2026-12-18; kept, default off).
 # NOT for repo release: enabled only via BUBLCAN_DEBUG_LOG=1 env or
 # --debug-log flag; default off with a single flag check overhead.
@@ -82,7 +82,7 @@ def set_lane_keys(spec: str):
     LANE_LABELS[:] = labels
 JUDGE_WINDOWS = [(0.040, "PERFECT"), (0.080, "GREAT"), (0.140, "GOOD")]
 MISS_WINDOW = 0.140
-SPEED_MIN, SPEED_MAX, SPEED_STEP = 0.30, 1.50, 0.05
+SPEED_MIN, SPEED_MAX, SPEED_STEP = 0.05, 1.50, 0.05
 SCROLL_MIN, SCROLL_MAX, SCROLL_STEP = 0.4, 3.0, 0.25
 def fmt_scroll(v):
     """x1.25 / x1.5 / x2 -- trim trailing zeros for 0.25 steps."""

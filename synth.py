@@ -228,13 +228,51 @@ def render_osu(chart, speed=1.0, sample_rate=SAMPLE_RATE,
         if progress is not None else None)
 
 
-_ojn_sample_cache = {}
+from collections import OrderedDict
+
+# Decoded .ojm sample banks are huge (40-180 MB of float32 PCM
+# per song) and were cached forever: every O2Jam song played
+# permanently added its bank to RSS. LRU with a byte cap keeps
+# the current song (keysound toggle / re-render stays fast)
+# without unbounded growth across songs. Cap is the Sample
+# cache setting (default 1 GB, roughly the last 10 songs'
+# banks; total peak stays under ~2 GB).
+_OJN_CACHE_MAX_BYTES = 1024 * 1024 * 1024
+_ojn_sample_cache = OrderedDict()
+
+
+def _ojn_cache_bytes():
+    return sum(a.nbytes for d in _ojn_sample_cache.values()
+               for a in d.values())
+
+
+def _evict_ojn_cache():
+    # always keep the most recent bank (current song), even if
+    # it alone exceeds the cap
+    while (len(_ojn_sample_cache) > 1
+           and _ojn_cache_bytes() > _OJN_CACHE_MAX_BYTES):
+        _ojn_sample_cache.popitem(last=False)
+
+
+def set_sample_cache_mb(mb):
+    """Apply the Sample cache setting; evict immediately when
+    the cap is lowered."""
+    global _OJN_CACHE_MAX_BYTES
+    try:
+        mb = int(float(mb))
+    except Exception:
+        mb = 1024
+    if mb not in (256, 512, 1024, 2048):
+        mb = 1024
+    _OJN_CACHE_MAX_BYTES = mb * 1024 * 1024
+    _evict_ojn_cache()
 
 
 def _ojn_decoded(chart, sample_rate, progress=None):
     """{sample_id: stereo float32 PCM} decoded from the .ojm."""
     path = chart.ojm_path
     if path in _ojn_sample_cache:
+        _ojn_sample_cache.move_to_end(path)
         return _ojn_sample_cache[path]
     import miniaudio
     import ojnchart
@@ -258,6 +296,7 @@ def _ojn_decoded(chart, sample_rate, progress=None):
         except Exception:
             pass
     _ojn_sample_cache[path] = out
+    _evict_ojn_cache()
     if progress is not None:
         progress(1.0)
     return out
@@ -527,6 +566,10 @@ def render_keysound_clips(chart, speed: float = 1.0,
     if cache is None:
         cache = {}
     clips = {}
+    # dedupe: notes sharing template + amp/pan share one clip
+    # array. Per-note copies cost 312 MB on 6033 (2885 notes,
+    # only ~895 distinct clips); sharing cuts that by ~2/3.
+    by_key = {}
     total_notes = max(1, len(chart.user_notes))
     for ni, note in enumerate(chart.user_notes):
         if progress is not None and ni % 256 == 0:
@@ -546,9 +589,13 @@ def render_keysound_clips(chart, speed: float = 1.0,
             cache[key] = wave
         gain, pan_l, pan_r = automation.gain_pan(note.channel, note.t)
         amp = 0.16 * (note.vol / 127) ** 1.4 * gain * 1.0
-        clip = np.empty((len(wave), 2), dtype=np.float32)
-        clip[:, 0] = wave * (amp * pan_l * 1.414)
-        clip[:, 1] = wave * (amp * pan_r * 1.414)
+        ckey = (key, round(amp, 6), round(pan_l, 5), round(pan_r, 5))
+        clip = by_key.get(ckey)
+        if clip is None:
+            clip = np.empty((len(wave), 2), dtype=np.float32)
+            clip[:, 0] = wave * (amp * pan_l * 1.414)
+            clip[:, 1] = wave * (amp * pan_r * 1.414)
+            by_key[ckey] = clip
         clips[id(note)] = clip
     return clips
 

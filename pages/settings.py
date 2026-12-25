@@ -71,6 +71,11 @@ class SettingsDraw:
                     value = (app.settings.get("library_root") or "(not set)").replace("\\", "/")
                 elif target == "default_speed_pct":
                     value = f"{app.settings[target]}%"
+                elif target == "sample_cache_mb":
+                    _mb = library.normalize_sample_cache_mb(
+                        app.settings.get(target))
+                    value = (f"{_mb // 1024} GB" if _mb >= 1024
+                             else f"{_mb} MB")
                 elif target == "scroll_auto_mode":
                     value = library.SCROLL_AUTO_MODE_LABELS[
                         library.normalize_scroll_auto_mode(
@@ -151,6 +156,7 @@ class SettingsKeys:
                  ("value", "Scroll preset scroll", "preset_scroll"),
                  ("value", "Scroll step", "scroll_step"),
                  ("value", "Countdown (3s)", "countdown"),
+                 ("value", "Sample cache", "sample_cache_mb"),
                  ("header", "JUDGMENT", None),
                  ("value", "Judge PERFECT window", "judge_perfect_ms"),
                  ("value", "Judge GREAT window", "judge_great_ms"),
@@ -234,6 +240,12 @@ class SettingsKeys:
             modes = library.SCROLL_AUTO_MODES
             cur = library.normalize_scroll_auto_mode(s.get(target))
             s[target] = modes[(modes.index(cur) + delta) % len(modes)]
+        elif target == "sample_cache_mb":
+            choices = library.SAMPLE_CACHE_MB_CHOICES
+            cur = library.normalize_sample_cache_mb(s.get(target))
+            s[target] = choices[(choices.index(cur) + delta)
+                                % len(choices)]
+            synth.set_sample_cache_mb(s[target])
         elif target == "preset_bpm":
             s[target] = max(60.0, min(300.0, s[target] + 5 * delta))
         elif target == "preset_scroll":

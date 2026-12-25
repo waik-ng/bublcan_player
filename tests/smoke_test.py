@@ -876,6 +876,13 @@ with tempfile.TemporaryDirectory() as d:
     library.save_settings(settings, sp)
     settings = library.load_settings(sp)
     assert settings["default_speed_pct"] == 85   # snapped to 5
+    settings["default_speed_pct"] = 5    # lower bound is 5%
+    library.save_settings(settings, sp)
+    assert library.load_settings(sp)["default_speed_pct"] == 5
+    settings["default_speed_pct"] = 1    # below bound clamps to 5
+    library.save_settings(settings, sp)
+    settings = library.load_settings(sp)
+    assert settings["default_speed_pct"] == 5
     assert settings["scroll_step"] == 0.35       # snapped to 0.05
     settings["default_speed_pct"] = 100
     settings["scroll_step"] = 0.25
@@ -939,6 +946,16 @@ with tempfile.TemporaryDirectory() as d:
     settings = library.load_settings(sp)
     assert settings["scroll_auto_mode"] == "constant"
     settings["scroll_auto_mode"] = "proportional"
+    # sample cache cap: default 1 GB, junk -> 1024, persists
+    assert settings["sample_cache_mb"] == 1024
+    settings["sample_cache_mb"] = "bogus"
+    library.save_settings(settings, sp)
+    assert library.load_settings(sp)["sample_cache_mb"] == 1024
+    settings["sample_cache_mb"] = 512
+    library.save_settings(settings, sp)
+    settings = library.load_settings(sp)
+    assert settings["sample_cache_mb"] == 512
+    settings["sample_cache_mb"] = 1024
     scores = library.load_scores(os.path.join(d, "scores.json"))
     # same 200 BPM song (preset 200 @ x1): scroll tracks BPM%
     for pct, want in ((50, 0.5), (100, 1.0), (150, 1.5)):
@@ -2845,6 +2862,27 @@ def test_results_to_detail_no_rebuild():
         _r.draw_frame(_dst, _app, 120, 240, 1.0)   # summary up
         _r.draw_frame(_dst, _app, 120, 240, 1.0)   # GC collect here
         assert _r._results_gc_for == id(_app.game.result)
+        # GC must come back on results: leaving it disabled while
+        # the summary idles let cyclic garbage grow unbounded
+        # (8.6 GB / Not Responding after 30 min, 2026-12-24)
+        assert _gc.isenabled(), "GC still disabled on results"
+        # paused play and learning are idle screens too
+        _app.game.mode = "play"
+        _app.game.engine.playing = False
+        _gc.disable()
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)
+        assert _gc.isenabled(), "GC still disabled while paused"
+        _app.game.mode = "learning"
+        _gc.disable()
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)
+        assert _gc.isenabled(), "GC still disabled in learning"
+        # actually playing keeps GC off
+        _app.game.mode = "play"
+        _app.game.engine.playing = True
+        _r.draw_frame(_dst, _app, 120, 240, 1.0)
+        assert not _gc.isenabled(), "GC enabled during play"
+        _app.game.engine.playing = False
+        _app.game.mode = "results"
         _app._preload_at = 0.0
         _app._to_detail_guarded()
         assert _app.screen == "detail"
@@ -2859,3 +2897,47 @@ def test_results_to_detail_no_rebuild():
 
 
 test_results_to_detail_no_rebuild()
+
+
+def test_per_song_memory_retention():
+    # each song played used to pin hundreds of MB: unbounded
+    # _ojn_sample_cache, per-note clip copies, retained template
+    # cache, and last song's audio held at select/menu
+    import numpy as _np
+    import synth as _synth
+    # ojn sample cache is byte-capped LRU
+    _saved = list(_synth._ojn_sample_cache.items())
+    try:
+        _synth.set_sample_cache_mb(1024)
+        assert _synth._OJN_CACHE_MAX_BYTES == 1024 * 1024 * 1024
+        _synth._ojn_sample_cache.clear()
+        for i in range(4):      # 160 MB each, 640 MB total
+            _synth._ojn_sample_cache[f"fake{i}"] = {
+                0: _np.zeros((20_000_000, 2), dtype=_np.float32)}
+        assert len(_synth._ojn_sample_cache) == 4
+        # lowering the cap evicts immediately (LRU first)
+        _synth.set_sample_cache_mb(256)
+        assert _synth._OJN_CACHE_MAX_BYTES == 256 * 1024 * 1024
+        assert list(_synth._ojn_sample_cache) == ["fake3"]
+        _synth.set_sample_cache_mb("junk")   # -> 1024
+        assert _synth._OJN_CACHE_MAX_BYTES == 1024 * 1024 * 1024
+    finally:
+        _synth.set_sample_cache_mb(1024)
+        _synth._ojn_sample_cache.clear()
+        _synth._ojn_sample_cache.update(_saved)
+    # demo song: clips deduped/shared, template cache dropped,
+    # release_song frees chart/audio, app update at select too
+    _demo = os.path.join(os.path.dirname(__file__), "..",
+                         "songs", "demo", "demo.vos")
+    _g = Game(ClockEngine(), False)
+    _g.load(_demo, autoplay=False)
+    _uniq = {id(a) for a in _g._clips.values()}
+    assert len(_uniq) < len(_g._clips), "clips not deduped"
+    assert _g._template_cache == {}, "template cache retained"
+    _g.release_song()
+    assert _g.chart is None and _g._clips == {} \
+        and _g._render_cache == {} and _g.engine.buf is None
+    print("per-song memory retention ok")
+
+
+test_per_song_memory_retention()

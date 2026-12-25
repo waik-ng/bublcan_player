@@ -102,6 +102,7 @@ DEFAULT_SETTINGS = {
     "bg_animation": True,       # slow bubble-sky background motion
     "ui_sounds": True,          # select tick + countdown beeps
     "bubble_size_pct": 120,     # hit/rising bubble size, 50-200%
+    "sample_cache_mb": 1024,    # decoded .ojm sample LRU cap
     "keys": dict(DEFAULT_KEYS),
 }
 
@@ -241,6 +242,18 @@ SCROLL_AUTO_MODE_LABELS = {"constant": "Constant",
 def normalize_scroll_auto_mode(value):
     """Saved scroll auto mode, junk/missing -> constant."""
     return value if value in SCROLL_AUTO_MODES else "constant"
+
+
+SAMPLE_CACHE_MB_CHOICES = (256, 512, 1024, 2048)
+
+
+def normalize_sample_cache_mb(value):
+    """Saved sample-cache cap (MB), junk/missing -> 1024."""
+    try:
+        v = int(float(value))
+    except Exception:
+        return 1024
+    return v if v in SAMPLE_CACHE_MB_CHOICES else 1024
 # judgment windows (ms): sane ranges, 5 ms steps, strictly ordered
 JUDGE_RANGES = {"judge_perfect_ms": (5, 100),
                 "judge_great_ms": (10, 200),
@@ -397,7 +410,7 @@ def map_content_mouse(pos, scale, window_size=None, physical_pos=None,
     return ((pos[0] - x) / scale, (pos[1] - y) / scale)
 
 
-SPEED_MIN_PCT, SPEED_MAX_PCT = 30, 150
+SPEED_MIN_PCT, SPEED_MAX_PCT = 5, 150
 GRADE_WEIGHTS = {"PERFECT": 1.0, "GREAT": 0.9, "GOOD": 0.8,
                  "MISS": 0.0, "BAD": 0.0}  # BAD = early hold release
 DENSITY_BUCKETS = 48
@@ -515,6 +528,8 @@ def load_settings(path=None):
     settings["ui_sounds"] = bool(settings.get("ui_sounds", True))
     settings["bubble_size_pct"] = clamp_bubble_size_pct(
         settings.get("bubble_size_pct", 120))
+    settings["sample_cache_mb"] = normalize_sample_cache_mb(
+        settings.get("sample_cache_mb", 1024))
     # quit must never be Esc: Esc is back / end-song only
     if settings["keys"].get("quit") in ("escape", "", None):
         settings["keys"]["quit"] = DEFAULT_KEYS["quit"]

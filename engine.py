@@ -33,6 +33,12 @@ class ClockEngine:
         self.playing = False
         self.loop_count = 0
 
+    def drop_buffer(self):
+        """Release the song buffer, keep voices/preview."""
+        self.buf = None
+        self.playing = False
+        self.loop = None
+
     @property
     def duration(self):
         return len(self.buf) / self.sr if self.buf is not None else 0.0
@@ -232,6 +238,15 @@ class SoundDeviceEngine:
             samplerate=sr, channels=2, dtype="float32",
             callback=self._callback, blocksize=512, latency="low")
         self._stream.start()
+
+    def drop_buffer(self):
+        """Release the song buffer, keep stream + voices
+        (select-screen preview) alive."""
+        with self._lock:
+            self.buf = None
+            self.playing = False
+            self.loop = None
+            self._frame = 0
 
     def close(self):
         if self._stream is not None:

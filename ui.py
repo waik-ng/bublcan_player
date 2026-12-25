@@ -1604,26 +1604,41 @@ class RendererBase:
             import gc as _gc
             _gc.collect()
             _gc.disable()   # no GC pauses during play
-        if app.screen == "game" and app.game.mode == "results":
-            # GC was disabled for the whole song; collect the
-            # accumulated garbage here, once the summary is
-            # already on screen (second results frame), instead
-            # of leaving it for the first detail frame after Esc
-            # (full collect over the stats/scores graph measured
-            # ~100ms with 300 recorded songs)
-            import gc as _gc
-            rid = id(app.game.result)
-            if getattr(self, "_results_gc_for", None) != rid:
-                if getattr(self, "_results_gc_seen", None) == rid:
-                    self._results_gc_for = rid
+        # GC stays off only while a song is actually running
+        # (countdown / playing, incl. practice). Every idle
+        # screen -- results, pause, learning, menus -- must get
+        # it back: results used to keep GC disabled for as long
+        # as the summary stayed up, so cyclic per-frame garbage
+        # accumulated unbounded (8.6 GB after 30 min idle).
+        import gc as _gc
+        _running = app.screen == "game" and (
+            app.game.mode == "countdown" or
+            (app.game.mode == "play" and app.game.engine.playing))
+        if _running:
+            if _gc.isenabled():
+                _gc.disable()
+        elif app.screen == "game" and app.game.mode == "results":
+            # collect once the summary is already on screen
+            # (second results frame), instead of leaving it for
+            # the first detail frame after Esc (full collect
+            # over the stats/scores graph measured ~100ms with
+            # 300 recorded songs), then re-enable GC for good
+            # identity, not id(): a new result dict can reuse a
+            # freed one's id and would skip the collect/enable
+            if getattr(self, "_results_gc_for_obj", None) \
+                    is not app.game.result:
+                if getattr(self, "_results_gc_seen_obj", None) \
+                        is app.game.result:
+                    self._results_gc_for_obj = app.game.result
+                    self._results_gc_for = id(app.game.result)
                     if not _gc.isenabled():
                         _gc.collect()
+                        _gc.enable()
                 else:
-                    self._results_gc_seen = rid
-        if app.screen != "game":
-            import gc as _gc
-            if not _gc.isenabled():
-                _gc.enable()
+                    self._results_gc_seen_obj = app.game.result
+        elif not _gc.isenabled():
+            _gc.collect()
+            _gc.enable()
         if state != getattr(self, "_prev_state", None):
             if app.screen == "game" and app.game.mode in (
                     "countdown", "ready", "play"):

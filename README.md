@@ -6,7 +6,7 @@ song libraries essentially in full, plus osu!mania (`.osu`) charts.
 
 The headline features are built-in practice tools:
 
-- **Adjustable BPM** — slow any song down (or speed it up) from 30%
+- **Adjustable BPM** — slow any song down (or speed it up) from 5%
   to 150% with pitch preserved, set per song on the detail page.
 - **Section replay practice** — a learning mode that charts your
   BAD/MISS density over the song, lets you trim any section with a
@@ -113,7 +113,9 @@ audio, display, library) with Tab category jumps, hold-to-move,
 PageUp/PageDown, and mouse wheel. Includes default BPM speed,
 scroll auto mode/preset, judgment windows, audio offset, FPS cap (120 by
 default), content scale, frosted-glass opacity, background
-animation, bubble size, and UI sounds.
+animation, bubble size, UI sounds, and the decoded-sample cache
+cap (Sample cache: 256 MB / 512 MB / 1 GB default / 2 GB; bounds
+memory when playing many O2Jam songs).
 
 A bundled demo song (`songs/demo/demo.vos`) is the default library
 for new users. `--demo` runs a self-playing demonstration in a

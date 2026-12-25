@@ -3,7 +3,7 @@
 Current state of the player. It plays the MyCanMusic (`.vos`) and
 O2Jam (`.ojn`/`.ojm`) libraries essentially in full, plus
 osu!mania (`.osu`) charts, with built-in practice tools as the
-headline features: adjustable BPM (30–150%, pitch preserved) and
+headline features: adjustable BPM (5–150%, pitch preserved) and
 section replay practice (learning mode with a BAD/MISS density
 histogram and a dual-anchor trim slider).
 
@@ -34,6 +34,11 @@ histogram and a dual-anchor trim slider).
   caps, ghosts, hit effects, hold bubbles) never bake into the
   cache. Countdown prewarms first-hit/hold render paths, audio
   voices, and GC; GC is disabled during play.
+- **Sample cache cap.** Decoded .ojm sample banks (40–180 MB per
+  song) sit in an LRU capped by the Sample cache setting
+  (256 MB / 512 MB / 1 GB default / 2 GB), so playing many O2Jam
+  songs keeps peak memory bounded (~2 GB at the default); lowering
+  the cap evicts immediately, always keeping the current song.
 
 ## Gameplay semantics
 
