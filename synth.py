@@ -183,25 +183,44 @@ def _time_stretch(buf, speed, progress=None):
     norm = np.zeros(out_len + win, dtype=np.float32)
     window = np.hanning(win).astype(np.float32)
     mono = buf.mean(axis=1)
+    # Similarity search dominated stretch time (~70%): full-rate
+    # correlate over +-tol per hop. Coarse search on 4x-decimated
+    # mono + full-rate refine within +-8 finds the same peak in
+    # ~93% of isolated trials (rest are near-equal grains; RMS /
+    # sample-jump metrics unchanged) at ~1/7 the search cost.
+    # Thread-parallel chunks measured SLOWER (np.correlate holds
+    # the GIL), so this stays serial. 2026-12-27 benchmark, V3 HX:
+    # 50% 5.1->1.9s, 20% 11.8->4.2s.
+    mono4 = np.ascontiguousarray(mono[::4])
+    seg = np.empty((win, 2), dtype=np.float32)
     pos_out = 0
-    prev_end = None
     while pos_out < out_len:
         nominal = int(pos_out * speed)
         if nominal + win + tol >= len(buf):
             break
-        if prev_end is not None and pos_out >= hop:
+        if pos_out >= hop:
             # find offset maximizing correlation with the
-            # already-written overlap region
-            ref = out[pos_out:pos_out + hop].mean(axis=1)
+            # already-written overlap region (channel sum;
+            # scale is irrelevant to argmax)
+            ref = (out[pos_out:pos_out + hop, 0]
+                   + out[pos_out:pos_out + hop, 1])
             lo = max(0, nominal - tol)
             hi = min(len(buf) - win, nominal + tol)
-            seg = mono[lo:hi + hop]
-            scores = np.correlate(seg, ref, mode="valid")
-            nominal = lo + int(np.argmax(scores))
-        seg = buf[nominal:nominal + win] * window[:, None]
+            lo4 = lo // 4
+            seg4 = mono4[lo4:(hi + hop) // 4]
+            ref4 = np.ascontiguousarray(ref[::4])
+            if len(seg4) >= len(ref4):
+                center = (lo4 + int(np.argmax(
+                    np.correlate(seg4, ref4, mode="valid")))) * 4
+                rlo = max(lo, center - 8)
+                rhi = min(hi, center + 8)
+                scores = np.correlate(mono[rlo:rhi + hop], ref,
+                                       mode="valid")
+                nominal = rlo + int(np.argmax(scores))
+        np.multiply(buf[nominal:nominal + win], window[:, None],
+                    out=seg)
         out[pos_out:pos_out + win] += seg
         norm[pos_out:pos_out + win] += window
-        prev_end = nominal + hop
         pos_out += hop
         if progress is not None and pos_out % (hop * 64) < hop:
             progress(min(1.0, pos_out / max(1, out_len)))
@@ -210,8 +229,10 @@ def _time_stretch(buf, speed, progress=None):
     # WSOLA overlap averaging drops loudness (~25% RMS at 70%
     # on V3); restore the input RMS so BPM% doesn't change
     # volume (peak overshoot is caught by the soft limiter)
-    rms_in = float(np.sqrt(np.mean(buf.astype(np.float64) ** 2)))
-    rms_out = float(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+    rms_in = float(np.sqrt(np.dot(buf.ravel(), buf.ravel())
+                           / max(1, buf.size)))
+    rms_out = float(np.sqrt(np.dot(out.ravel(), out.ravel())
+                            / max(1, out.size)))
     if rms_in > 0 and rms_out > 0:
         out *= np.float32(min(1.6, max(0.8, rms_in / rms_out)))
     return out
