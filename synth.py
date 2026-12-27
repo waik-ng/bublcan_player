@@ -15,6 +15,8 @@ replace it later without touching the player.
 from __future__ import annotations
 
 import bisect
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 
@@ -111,24 +113,33 @@ def _note_wave(pitch: int, program: int, dur: float, sr: int) -> np.ndarray:
         amp *= rolloff
         wave += amp * sk
         k += 1
-    # envelope
+    # envelope (in-place where possible: fewer full-length
+    # temps, values unchanged)
     attack = 0.003 if env_class == "perc" else 0.03
     env = np.minimum(t / attack, 1.0)
+    tmp = np.empty_like(t)
     if env_class == "perc":
         tau = max(dur, 0.3) / 3.0
-        env *= np.exp(-t / tau)
+        np.divide(t, -tau, out=tmp)
+        np.exp(tmp, out=tmp)
+        env *= tmp
         # note-off cut
         off = t > dur
         if off.any():
             env[off] *= np.exp(-(t[off] - dur) * 60)
     else:
-        env *= 0.85 + 0.15 * np.exp(-t * 2)
+        np.multiply(t, -2.0, out=tmp)
+        np.exp(tmp, out=tmp)
+        tmp *= 0.15
+        tmp += 0.85
+        env *= tmp
         off = t > dur
         if off.any():
             env[off] *= np.exp(-(t[off] - dur) * 25)
     wave *= env
     peak = np.max(np.abs(wave)) or 1.0
-    return (wave / peak).astype(np.float32)
+    wave /= peak
+    return wave
 
 
 class _ChannelAutomation:
@@ -461,9 +472,15 @@ def render(chart, speed: float = 1.0, sample_rate: int = SAMPLE_RATE,
     if cache is None:
         cache = {}
     total_notes = max(1, len(chart.notes))
+    # Collect jobs first (note order preserved) so templates
+    # can be generated in parallel and the slice-add can be
+    # partitioned by time segment. Per-sample add order stays
+    # the serial order, so output is bit-identical.
+    jobs = []          # (start, key, amp_l, amp_r)
+    needed = {}        # key -> (pitch, program, dur, is_drum)
     for ni, note in enumerate(chart.notes):
         if progress is not None and ni % 256 == 0:
-            progress(ni / total_notes)
+            progress(0.2 * ni / total_notes)
         # covered user notes are not playable, so they belong
         # in the backing track or they would be silent
         if note.is_user and not include_user and not note.covered:
@@ -475,37 +492,131 @@ def render(chart, speed: float = 1.0, sample_rate: int = SAMPLE_RATE,
             continue
         dur = max(note.dur / speed, 0.04)
         is_drum = note.program >= 128 or note.channel == 9
-        # template cache: quantize duration to 20 ms buckets
-        bucket = int(dur * 20)  # 50 ms buckets
+        # template cache: quantize duration to 50 ms buckets;
+        # first note with a key defines the template, as before
+        bucket = int(dur * 20)
         key = (note.pitch, 128 if is_drum else note.program, bucket)
-        wave = cache.get(key)
-        if wave is None:
-            if is_drum:
-                wave = _drum_wave(note.pitch, dur, sr)
-            else:
-                wave = _note_wave(note.pitch, note.program, dur, sr)
-            cache[key] = wave
+        if key not in cache and key not in needed:
+            needed[key] = (note.pitch, note.program, dur, is_drum)
         gain, pan_l, pan_r = automation.gain_pan(note.channel, note.t)
         amp = 0.16 * (note.vol / 127) ** 1.4 * gain
-        # Clip the wave to the window [lo, hi). The wave can be
-        # shorter than the note (fixed-length drum one-shots), so
-        # a note overlapping the window start may already be
-        # silent by then -- slicing wave[-start:...] then gives
-        # an empty seg against a non-empty buf slice (crash).
-        # lo-start keeps the envelope phase offset.
-        lo = max(0, start)
-        hi = min(start + len(wave), len(buf))
-        if hi <= lo:
-            continue
-        seg = wave[lo - start:hi - start]
-        buf[lo:hi, 0] += seg * (amp * pan_l * 1.414)
-        buf[lo:hi, 1] += seg * (amp * pan_r * 1.414)
-    # soft clip + normalize
-    buf = np.tanh(buf * np.float32(1.1))
-    peak = (float(np.max(np.abs(buf))) if len(buf) else 0.0) or 1.0
-    buf *= 0.89 / peak
-    return buf.astype(np.float32)
+        jobs.append((start, key, amp * pan_l * 1.414,
+                     amp * pan_r * 1.414))
+    workers = min(8, os.cpu_count() or 1)
+    # templates: independent, numpy releases the GIL
+    if needed:
+        def make(item):
+            key, (pitch, program, dur, is_drum) = item
+            wave = (_drum_wave(pitch, dur, sr) if is_drum
+                    else _note_wave(pitch, program, dur, sr))
+            return key, wave
+        items = list(needed.items())
+        # parallel only for large template work (low BPM%):
+        # at 100% the per-template numpy calls are small and
+        # thread/GIL contention costs more than it saves
+        est_samples = sum(min(dur, 8.0) for _k, (_p, _pr, dur, _d)
+                          in items) * sr
+        if workers > 1 and len(items) > 50 and est_samples > 30_000_000:
+            # batch into a few chunks: one future per template
+            # drowns in scheduling/GIL contention
+            nchunk = workers * 4
+            chunks = [items[i::nchunk] for i in range(nchunk)]
 
+            def make_chunk(chunk):
+                return [make(it) for it in chunk]
+
+            done = 0
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(make_chunk, c) for c in chunks if c]
+                for fut in as_completed(futs):
+                    for key, wave in fut.result():
+                        cache[key] = wave
+                    done += 1
+                    if progress is not None:
+                        progress(0.2 + 0.3 * done / len(futs))
+        else:
+            for it in items:
+                key, wave = make(it)
+                cache[key] = wave
+    if progress is not None:
+        progress(0.5)
+    # slice-add, partitioned by time segment when large
+    resolved = [(start, cache[key], amp_l, amp_r)
+                for start, key, amp_l, amp_r in jobs]
+    slice_samples = sum(
+        max(0, min(start + len(wave), len(buf)) - max(0, start))
+        for start, wave, _l, _r in resolved)
+
+    def add_range(seg_lo, seg_hi, seg_jobs=None):
+        for start, wave, amp_l, amp_r in (
+                resolved if seg_jobs is None else seg_jobs):
+            # clip wave to [lo, hi); lo-start keeps the
+            # envelope phase for notes overlapping the window
+            lo = max(seg_lo, start)
+            hi = min(seg_hi, start + len(wave), len(buf))
+            if hi <= lo:
+                continue
+            seg = wave[lo - start:hi - start]
+            buf[lo:hi, 0] += seg * amp_l
+            buf[lo:hi, 1] += seg * amp_r
+
+    if workers > 1 and slice_samples > 250_000_000 and len(buf):
+        nseg = workers * 4
+        bounds = [(len(buf) * i // nseg, len(buf) * (i + 1) // nseg)
+                  for i in range(nseg)]
+        # pre-bucket jobs into the segments they overlap (in
+        # note order, so per-sample add order is unchanged);
+        # scanning every job per segment cost more than it saved
+        seg_len = max(1, len(buf) // nseg)
+        buckets = [[] for _ in range(nseg)]
+        for job in resolved:
+            start, wave = job[0], job[1]
+            lo = min(nseg - 1, max(0, start) // seg_len)
+            hi = min(nseg - 1,
+                     max(0, start + len(wave) - 1) // seg_len)
+            for si in range(lo, hi + 1):
+                buckets[si].append(job)
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(add_range, lo, hi, buckets[i])
+                    for i, (lo, hi) in enumerate(bounds) if hi > lo]
+            for fut in as_completed(futs):
+                fut.result()
+                done += 1
+                if progress is not None:
+                    progress(0.5 + 0.45 * done / len(futs))
+    else:
+        add_range(0, len(buf))
+    # soft clip + normalize, in place (the old version
+    # allocated two full-size temps here: at 5% speed that
+    # was ~1.2 GB of extra traffic and peak RSS)
+    if len(buf):
+        def clip_range(seg_lo, seg_hi):
+            part = buf[seg_lo:seg_hi]
+            part *= np.float32(1.1)
+            np.tanh(part, out=part)
+            return float(np.max(np.abs(part))) if len(part) else 0.0
+
+        def scale_range(seg_lo, seg_hi, factor):
+            buf[seg_lo:seg_hi] *= factor
+
+        if workers > 1 and len(buf) > 16_000_000:
+            nseg = workers * 4
+            bounds = [(len(buf) * i // nseg,
+                       len(buf) * (i + 1) // nseg)
+                      for i in range(nseg)]
+            bounds = [(lo, hi) for lo, hi in bounds if hi > lo]
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                peak = max(ex.map(lambda b: clip_range(*b), bounds))
+                factor = 0.89 / (peak or 1.0)
+                list(ex.map(lambda b: scale_range(b[0], b[1], factor),
+                            bounds))
+        else:
+            peak = clip_range(0, len(buf))
+            buf *= 0.89 / (peak or 1.0)
+    if progress is not None:
+        progress(1.0)
+    return buf
 
 def make_hitsound(kind: str, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Short key-tap feedback sound (stereo float32)."""
