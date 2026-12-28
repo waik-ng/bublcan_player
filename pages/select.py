@@ -356,6 +356,80 @@ class SelectKeys:
         self.list_visual = max(
             0.0, min(self.list_visual, max(0, len(self.entries) - 1)))
         self._sel_changed_at = time.perf_counter()
+        self._remember_selection()
+
+    def _remember_selection(self):
+        """Persist cursor song (+ folder context) for next
+        startup. Last SELECTED, not last played. Skipped while a
+        startup restore is pending so the initial Recent list
+        cannot overwrite the saved song before it is applied."""
+        if getattr(self, "_restore_pending", None):
+            return
+        if self.demo_sandbox or not self.selected:
+            return
+        path = self.selected["path"]
+        changed = library.set_folder_cursor(
+            self.settings, self.folder, path)
+        if self.settings.get("last_selected_path") != path or \
+                self.settings.get("last_selected_folder") != self.folder:
+            self.settings["last_selected_path"] = path
+            self.settings["last_selected_folder"] = self.folder
+            changed = True
+        if changed:
+            self.dirty_stores.add("settings")
+
+    def _try_restore_selection(self, final=False):
+        """Startup: land on previous session's cursor song.
+        Called after scan refreshes; final=True once scan done
+        (missing song then falls back to Recent)."""
+        pending = getattr(self, "_restore_pending", None)
+        if not pending or self.demo_sandbox:
+            self._restore_pending = None
+            return
+        entry = self.index.by_path(pending)
+        if entry is None:
+            if final:
+                self._restore_pending = None
+                # fall back to current behavior: Recent, top
+                if self.folder != "@recent":
+                    self.folder = "@recent"
+                    self.folder_cursor = 1
+                    self.search = library.get_folder_filter(
+                        self.settings, self.folder)
+                    self.search_caret = len(self.search)
+                    self.refresh_entries()
+                self.focus = "list"
+            return
+        saved = self.settings.get("last_selected_folder") or ""
+        real = library._effective_folder(entry.get("rel", ""))
+        items = [f for f, _ in self.folder_items()]
+        for folder in dict.fromkeys((saved, real)):
+            if folder not in items:
+                continue
+            self.folder = folder
+            self.folder_cursor = items.index(folder)
+            self.search = library.get_folder_filter(
+                self.settings, folder)
+            self.search_caret = len(self.search)
+            self.search_anchor = None
+            self.refresh_entries(keep_cursor=True, keep_path=pending)
+            if self.selected and self.selected["path"] == pending:
+                break
+            # filtered out / not in this virtual folder: retry
+            # unfiltered before giving up on this folder
+            if self.search:
+                self.search = ""
+                self.search_caret = 0
+                library.set_folder_filter(self.settings, folder, "")
+                self.refresh_entries(keep_cursor=True,
+                                     keep_path=pending)
+                if self.selected and \
+                        self.selected["path"] == pending:
+                    break
+        self._restore_pending = None
+        self.focus = "list"
+        self._settle_select_visual()
+        self._remember_selection()
 
     def _settle_select_visual(self):
         """Snap animated cursors exactly onto the integer cursors.
@@ -496,7 +570,9 @@ class SelectKeys:
             self.dirty_stores.add("settings")
 
     def switch_folder(self, folder):
-        """Switch folder, restoring its own remembered filter."""
+        """Switch folder, restoring its own remembered filter
+        and cursor song (scroll position). Remembered song
+        filtered out -> nearest index (clamped old cursor)."""
         if folder == self.folder:
             return
         self._remember_filter()
@@ -508,7 +584,14 @@ class SelectKeys:
         self._search_history_index = None
         library.set_last_filter(self.settings, self.search)
         self._stop_preview()
-        self.refresh_entries()
+        keep = library.get_folder_cursor(self.settings, folder)
+        if keep:
+            self.refresh_entries(keep_cursor=True, keep_path=keep)
+        else:
+            self.refresh_entries()
+        # snap: don't slide across unrelated songs
+        self.list_visual = float(self.cursor)
+        self.list_visual_vel = 0.0
 
     def _remember_search(self, query=None):
         """Save a confirmed filter to recents (persisted).
@@ -694,6 +777,10 @@ class SelectKeys:
         if not self.entries:
             self.say("No songs match the current filter")
             return
+        self._restore_pending = None
+        # land back on the list with song focus (Esc from the
+        # detail it opens, or Esc cancelling the spin)
+        self.set_focus("list")
         self._stop_preview()
         pool = [i for i, e in enumerate(self.entries)
                 if e["path"] != exclude_path] \
@@ -717,8 +804,10 @@ class SelectKeys:
                 break
         self.cursor = max(0, min(self.cursor,
                                  max(0, len(self.entries) - 1)))
+        self.set_focus("list")
         self._settle_select_visual()
         self._sel_changed_at = time.perf_counter()
+        self._remember_selection()
 
     def _search_sel(self):
         if self.search_anchor is None:
@@ -890,6 +979,7 @@ class SelectKeys:
         return True
 
     def _move_cursor(self, delta):
+        self._restore_pending = None
         if self.entries:
             new = max(0, min(len(self.entries) - 1,
                              self.cursor + delta))
@@ -898,8 +988,10 @@ class SelectKeys:
                 self.play_ui_tick()
                 self._sel_changed_at = time.perf_counter()
                 self._stop_preview()
+                self._remember_selection()
 
     def _move_folder(self, delta):
+        self._restore_pending = None
         items = self.folder_items()
         old = self.folder_cursor
         self.folder_cursor = max(0, min(len(items) - 1,

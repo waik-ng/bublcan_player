@@ -3123,3 +3123,97 @@ def test_bullettime():
 
 
 test_bullettime()
+
+
+def test_random_focus_and_restore():
+    """F6 random puts focus on song list; startup restores the
+    previous session's cursor song + folder, missing -> Recent."""
+    import copy as _copy
+    with tempfile.TemporaryDirectory() as d:
+        for sub, names in (("a", ("1.vos", "2.vos")),
+                           ("b", ("3.vos", "4.vos"))):
+            os.makedirs(os.path.join(d, sub))
+            for n in names:
+                shutil.copy(os.path.join(FILES, "7725.vos"),
+                            os.path.join(d, sub, n))
+
+        def make(saved):
+            st = _copy.deepcopy(library.DEFAULT_SETTINGS)
+            st.update(saved)
+            st["library_root"] = d
+            idx = library.LibraryIndex(
+                os.path.join(d, "idx.json"))
+            app = App(ClockEngine(), False, settings=st,
+                      scores={"songs": {}, "favorites": [],
+                              "recent": []}, index=idx)
+            for _ in range(100):
+                app.update()
+                if not app.scan_state and not app._restore_pending:
+                    break
+                time.sleep(0.02)
+            app.update()
+            return app
+
+        app = make({})
+        app.switch_folder("b")
+        app._move_cursor(1)
+        assert app.selected["file_name"] == "4.vos"
+        assert app.settings["last_selected_folder"] == "b"
+        saved = dict(app.settings)
+        # random from folders focus -> list focus, Esc back too
+        app.screen = "select"
+        app.set_focus("folders")
+        app.start_random(span=0.01)
+        assert app.focus == "list"
+        app.roulette["until"] = 0
+        app.update()
+        assert app.screen == "detail"
+        app.handle_key(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0, unicode=""))
+        assert app.screen == "select" and app.focus == "list"
+        # restart lands on last cursor song in its folder;
+        # go through load_settings (real startup path: unknown
+        # keys are dropped there, which once ate last_selected_*)
+        spath = os.path.join(d, "settings.json")
+        with open(spath, "w") as f:
+            json.dump(saved, f)
+        loaded = library.load_settings(spath)
+        assert loaded["last_selected_folder"] == "b"
+        assert loaded["folder_cursors"].get("b", "").endswith("4.vos")
+        app2 = make(loaded)
+        assert app2.folder == "b" and app2.focus == "list"
+        assert app2.selected["file_name"] == "4.vos"
+        app2._move_cursor(-1)
+        assert app2.selected["file_name"] == "3.vos"
+        # per-folder cursor memory: a -> b -> a restores each
+        app2.switch_folder("a")
+        app2._move_cursor(1)
+        assert app2.selected["file_name"] == "2.vos"
+        app2.switch_folder("b")
+        assert app2.selected["file_name"] == "3.vos"
+        app2.switch_folder("a")
+        assert app2.selected["file_name"] == "2.vos"
+        # remembered song filtered out -> clamped, no crash
+        library.set_folder_filter(app2.settings, "b", "id:4")
+        app2.switch_folder("b")
+        assert app2.selected["file_name"] == "4.vos"
+        library.set_folder_filter(app2.settings, "b", "")
+        # selection made in Recent restores Recent
+        app2.scores["recent"] = [os.path.join(d, "a", "1.vos")]
+        app2.switch_folder("@recent")
+        assert app2.selected["file_name"] == "1.vos"
+        saved_r = dict(app2.settings)
+        assert saved_r["last_selected_folder"] == "@recent"
+        app_r = make(saved_r)
+        # scores not carried in make(): song absent from Recent
+        # list, restore retries its real folder
+        assert app_r.selected["file_name"] == "1.vos"
+        # missing song falls back to Recent
+        saved["last_selected_path"] = os.path.join(d, "b", "gone.vos")
+        app3 = make(saved)
+        assert app3.folder == "@recent"
+        assert app3._restore_pending is None
+    print("random focus + restore ok")
+
+
+test_random_focus_and_restore()

@@ -96,6 +96,9 @@ DEFAULT_SETTINGS = {
     "last_filter": "",          # active search filter, restored
     "folder_filters": {},       # folder -> its own search filter
     "folder_recent_filters": {},  # folder -> recent-filter chips
+    "folder_cursors": {},       # folder -> last cursor song path
+    "last_selected_path": "",   # cursor song at exit (restore)
+    "last_selected_folder": "",  # folder context of that song
     "content_scale": 1.0,       # UI content scale inside fixed window
     "frosted_opacity_pct": 50,  # glass tint strength 0-100%
                                  # (100 = original look)
@@ -171,6 +174,37 @@ def set_folder_filter(settings, folder, query):
     settings["folder_filters"] = filters
     changed = set_last_filter(settings, query)
     return changed or old != query
+
+
+def normalize_folder_cursors(value):
+    """Sanitize {folder: cursor song path}: string keys/values,
+    empty paths dropped (absent = no remembered cursor)."""
+    out = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                out[k] = v
+    return out
+
+
+def get_folder_cursor(settings, folder):
+    return normalize_folder_cursors(
+        settings.get("folder_cursors")).get(folder)
+
+
+def set_folder_cursor(settings, folder, path):
+    """Remember folder's cursor song. Returns True if changed."""
+    cursors = normalize_folder_cursors(
+        settings.get("folder_cursors"))
+    if cursors.get(folder) == path:
+        settings["folder_cursors"] = cursors
+        return False
+    if path:
+        cursors[folder] = path
+    else:
+        cursors.pop(folder, None)
+    settings["folder_cursors"] = cursors
+    return True
 
 
 def normalize_folder_recent_filters(value):
@@ -507,6 +541,11 @@ def load_settings(path=None):
         settings.get("last_filter"))
     settings["folder_filters"] = normalize_folder_filters(
         settings.get("folder_filters"))
+    settings["folder_cursors"] = normalize_folder_cursors(
+        settings.get("folder_cursors"))
+    for _k in ("last_selected_path", "last_selected_folder"):
+        if not isinstance(settings.get(_k), str):
+            settings[_k] = ""
     # migrate window_scale (OS window resize, removed: it
     # black-screened) to content_scale, capped at 100%
     if "content_scale" not in saved and "window_scale" in saved:

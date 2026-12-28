@@ -101,8 +101,15 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
         self.settings["recent_filters"] = \
             self.settings["folder_recent_filters"].get(
                 "@recent", [])
+        self.settings["folder_cursors"] = \
+            library.normalize_folder_cursors(
+                self.settings.get("folder_cursors"))
         self.entries = []
         self.cursor = 0
+        # previous session's cursor song, applied once the index
+        # has it (cache hit now, or after the startup scan)
+        self._restore_pending = \
+            self.settings.get("last_selected_path") or None
         # animated (fractional) cursor positions for smooth list
         # scrolling; springs chase the integer cursors in update()
         self.list_visual = 0.0
@@ -161,6 +168,11 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
                 self.settings["library_root"] = bundled
         if self.settings.get("library_root"):
             self.start_scan()
+            self._try_restore_selection(
+                final=not (self._scan_thread
+                           and self._scan_thread.is_alive()))
+        else:
+            self._restore_pending = None
 
     def apply_settings(self):
         s = self.settings
@@ -454,10 +466,12 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
         if self._scan_done:
             self._scan_done = False
             self.refresh_entries(keep_cursor=True)
+            self._try_restore_selection(final=True)
         elif self.scan_state and now >= self._scan_refresh_at:
             # show songs progressively while the scan runs
             self._scan_refresh_at = now + 0.5
             self.refresh_entries(keep_cursor=True)
+            self._try_restore_selection()
         self._apply_pending_loads()
         self._maybe_preload()
         self._maybe_fill_selected()
@@ -480,6 +494,7 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
                         break
                 self.roulette = None
                 self.play_ui_tick(now)
+                self._remember_selection()
                 if self.selected:
                     self.open_detail(self.selected)
         self._maybe_preview()
@@ -661,6 +676,7 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
             self.menu_cursor = data
             return self._key_menu(pygame.K_RETURN)
         if action == "folder":
+            self._restore_pending = None
             if data != self.folder_cursor:
                 self.play_ui_tick()
             self.folder_cursor = data
@@ -670,11 +686,13 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
             if data == self.cursor and self.selected:
                 self.open_detail(self.selected)
             else:
+                self._restore_pending = None
                 self.cursor = data
                 self.play_ui_tick()
                 self.set_focus("list")
                 self._sel_changed_at = time.perf_counter()
                 self._stop_preview()
+                self._remember_selection()
         elif action == "search":
             now = time.perf_counter()
             if self.focus == "search" and \
