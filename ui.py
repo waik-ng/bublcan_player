@@ -1673,6 +1673,7 @@ class RendererBase:
             key = (dst.get_size(), round(k, 3), id(game.chart),
                    game.scroll, game.speed, game.keysound,
                    game.offset_ms, game.ghost, game.debug,
+                   getattr(game, "session_play_mode", "normal"),
                    app.settings.get("bubble_size_pct"),
                    app.settings.get("frosted_opacity_pct"))
             if getattr(self, "_static_key", None) != key:

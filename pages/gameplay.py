@@ -1053,8 +1053,12 @@ class GameplayDraw:
         surf.blit(self.font(F(18)).render(f"max combo {game.max_combo}",
                                           True, DIM), (px + 20, Y(524)))
         erase(614, 72)
+        _pm = getattr(game, "session_play_mode", "normal")
         line1 = self._fit(f"BPM {int(round(game.speed * 100))}%   "
-                          f"scroll x{fmt_scroll(game.scroll)}", F(20), False, pw - 40)
+                          f"scroll x{fmt_scroll(game.scroll)}"
+                          + ("" if _pm == "normal" else
+                             f"   {_pm.capitalize()}"),
+                          F(20), False, pw - 40)
         surf.blit(self.font(F(20)).render(line1, True, TEXT),
                   (px + 20, Y(614)))
         line2 = self._fit(f"keysound {'ON' if game.keysound else 'OFF'} (F8) · "
@@ -1145,8 +1149,12 @@ class GameplayDraw:
                                           True, DIM), (px + 20, Y(524)))
 
         card(580, 118, "SETTINGS")
+        _pm = getattr(game, "session_play_mode", "normal")
         line1 = self._fit(f"BPM {int(round(game.speed * 100))}%   "
-                          f"scroll x{fmt_scroll(game.scroll)}", F(20), False, pw - 40)
+                          f"scroll x{fmt_scroll(game.scroll)}"
+                          + ("" if _pm == "normal" else
+                             f"   {_pm.capitalize()}"),
+                          F(20), False, pw - 40)
         surf.blit(self.font(F(20)).render(line1, True, TEXT),
                   (px + 20, Y(614)))
         line2 = self._fit(f"keysound {'ON' if game.keysound else 'OFF'} (F8) · "

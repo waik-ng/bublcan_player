@@ -76,6 +76,8 @@ class BulletTime:
         self.wrong = 0
         self.finished = False
         self.wrong_flash = {}   # lane -> wall time flash ends
+        self._play_mode = "normal"   # mapping of this session
+        self._play_seed = None       # reused on restart
         self._prev_held = set()
         self._last_wall = None
 
@@ -101,6 +103,14 @@ class BulletTime:
         game.engine.pause()
         game.engine.clear_voices()
         game.held.clear()
+        if getattr(game, "_learn_seed_active", False):
+            # inside the learning page: the page session's
+            # fixed seed, same as practice and the preview
+            game._apply_learn_play_mode()
+        else:
+            game._apply_play_mode()
+        self._play_mode = game.session_play_mode
+        self._play_seed = game.play_seed
         self._reset()
         game.mode = "bullettime"
         game._say("Bullet time — silent, press the sequence "
@@ -161,6 +171,10 @@ class BulletTime:
     def restart(self):
         if self.chart is not None:
             self.game.held.clear()
+            # restart inside the page/session reuses the seed;
+            # only re-entering the learning page picks a new one
+            self.game._apply_play_mode(self._play_mode,
+                                       self._play_seed)
             self._reset()
             self.game.mode = "bullettime"
 

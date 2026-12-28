@@ -76,6 +76,10 @@ class SettingsDraw:
                         app.settings.get(target))
                     value = (f"{_mb // 1024} GB" if _mb >= 1024
                              else f"{_mb} MB")
+                elif target == "play_mode":
+                    value = library.PLAY_MODE_LABELS[
+                        library.normalize_play_mode(
+                            app.settings.get(target))]
                 elif target == "scroll_auto_mode":
                     value = library.SCROLL_AUTO_MODE_LABELS[
                         library.normalize_scroll_auto_mode(
@@ -157,6 +161,7 @@ class SettingsKeys:
                  ("value", "Scroll step", "scroll_step"),
                  ("value", "Countdown (3s)", "countdown"),
                  ("value", "Sample cache", "sample_cache_mb"),
+                 ("value", "Play mode", "play_mode"),
                  ("header", "JUDGMENT", None),
                  ("value", "Judge PERFECT window", "judge_perfect_ms"),
                  ("value", "Judge GREAT window", "judge_great_ms"),
@@ -240,6 +245,11 @@ class SettingsKeys:
             modes = library.SCROLL_AUTO_MODES
             cur = library.normalize_scroll_auto_mode(s.get(target))
             s[target] = modes[(modes.index(cur) + delta) % len(modes)]
+        elif target == "play_mode":
+            modes = library.PLAY_MODES
+            cur = library.normalize_play_mode(s.get(target))
+            s[target] = modes[(modes.index(cur) + delta) % len(modes)]
+            self.game.play_mode = s[target]
         elif target == "sample_cache_mb":
             choices = library.SAMPLE_CACHE_MB_CHOICES
             cur = library.normalize_sample_cache_mb(s.get(target))

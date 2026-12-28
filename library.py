@@ -19,6 +19,7 @@ import time
 
 import sys
 
+import playmode
 import voschart
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -106,6 +107,7 @@ DEFAULT_SETTINGS = {
     "ui_sounds": True,          # select tick + countdown beeps
     "bubble_size_pct": 120,     # hit/rising bubble size, 50-200%
     "sample_cache_mb": 1024,    # decoded .ojm sample LRU cap
+    "play_mode": "normal",      # normal/mirror/random lane map
     "keys": dict(DEFAULT_KEYS),
 }
 
@@ -277,6 +279,10 @@ def normalize_scroll_auto_mode(value):
     """Saved scroll auto mode, junk/missing -> constant."""
     return value if value in SCROLL_AUTO_MODES else "constant"
 
+
+PLAY_MODES = playmode.MODES
+PLAY_MODE_LABELS = playmode.LABELS
+normalize_play_mode = playmode.normalize
 
 SAMPLE_CACHE_MB_CHOICES = (256, 512, 1024, 2048)
 
@@ -522,6 +528,8 @@ def load_settings(path=None):
     settings["scroll_step"] = max(0.05, min(0.5, round(step, 2)))
     settings["scroll_auto_mode"] = normalize_scroll_auto_mode(
         settings.get("scroll_auto_mode"))
+    settings["play_mode"] = normalize_play_mode(
+        settings.get("play_mode"))
     (settings["judge_perfect_ms"], settings["judge_great_ms"],
      settings["judge_good_ms"]) = clamp_judge_windows(
         settings["judge_perfect_ms"], settings["judge_great_ms"],

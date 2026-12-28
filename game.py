@@ -5,7 +5,7 @@ import threading, time, warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 import numpy as np
 import pygame
-import library, practice, synth, voschart
+import library, playmode, practice, synth, voschart
 from voschart import is_hold as _is_hold, load_chart
 from common import *
 import common
@@ -92,6 +92,19 @@ class Game:
         self.countdown_total = 3.0
         self.chart_path = None      # path of loaded chart (replay)
         self.replay_mode = False    # playing back last_replay
+        self.play_mode = "normal"   # setting: normal/mirror/random
+        self.session_play_mode = "normal"  # this run (replay too)
+        self.lane_map = list(range(7))     # orig lane -> played
+        self.play_seed = None       # Random seed of this run
+        # learning page session: one fixed Random seed from entry
+        # until exit; practice/bullet-time restarts reuse it
+        self.learn_play_mode = "normal"
+        self.learn_play_seed = None
+        self._learn_seed_active = False
+        self._pre_learn_play_mode = "normal"
+        self._pre_learn_play_seed = None
+        self._replay_play_mode = "normal"
+        self._replay_play_seed = None
         self.last_replay_data = None  # freshest formal-play replay
         # JSON state lives in memory during runtime; dirty stores
         # are written only on clean exit (App.flush_all)
@@ -121,6 +134,47 @@ class Game:
         self._seen_loop_count = 0
         self._results_recorded = False
         self._replay_inputs = []
+
+    def _apply_play_mode(self, mode=None, seed=None):
+        """(Re)map lanes for a new session; Random reshuffles
+        unless a seed is given (replay / learning page)."""
+        mode = playmode.normalize(
+            self.play_mode if mode is None else mode)
+        self.lane_map, self.play_seed = playmode.lane_map(mode, seed)
+        self.session_play_mode = mode
+        playmode.apply(self.chart, self.lane_map)
+        return self.lane_map
+
+    def _fix_learn_play_mode(self):
+        """Entering the learning page fixes one Random seed for
+        the whole page session and applies it immediately, so
+        the edit-page preview matches practice/bullet time.
+        The pre-entry mapping is remembered: leaving the page
+        restores it (F7 mid-song must not remap a resumed run)."""
+        if self._learn_seed_active:
+            return
+        self._pre_learn_play_mode = self.session_play_mode
+        self._pre_learn_play_seed = self.play_seed
+        self.learn_play_mode = playmode.normalize(self.play_mode)
+        self._apply_play_mode(self.learn_play_mode)
+        self.learn_play_seed = self.play_seed
+        self._learn_seed_active = True
+
+    def _apply_learn_play_mode(self):
+        """Practice/bullet time inside the learning page reuse
+        the page session's fixed seed (no reshuffle on restart)."""
+        if not self._learn_seed_active:
+            self._fix_learn_play_mode()
+            return self.lane_map
+        return self._apply_play_mode(self.learn_play_mode,
+                                     self.learn_play_seed)
+
+    def _clear_learn_play_mode(self, restore=False):
+        if restore and self._learn_seed_active and self.chart:
+            self._apply_play_mode(self._pre_learn_play_mode,
+                                  self._pre_learn_play_seed)
+        self._learn_seed_active = False
+        self.learn_play_seed = None
 
     @staticmethod
     def prepare(path, speed, keysound, progress=None, cancelled=None):
@@ -164,6 +218,14 @@ class Game:
         self.replay_mode = False
         self._replay_playback = None
         self.chart = prep["chart"]
+        playmode.capture(self.chart)
+        # fresh chart lanes are unmapped; any learning page
+        # session belonged to the previous chart
+        self._clear_learn_play_mode()
+        self.session_play_mode = "normal"
+        self.lane_map = list(range(7))
+        self.play_seed = None
+        playmode.apply(self.chart, self.lane_map)
         self.sections = prep["sections"]
         self.loop_section = None
         self._render_cache = {(round(self.speed, 2), self.keysound):
@@ -249,6 +311,7 @@ class Game:
         self._learn_stats_cache = None
         self._template_cache = {}
         self.loop_section = None
+        self._clear_learn_play_mode()
         self.mode = "empty"
         try:
             self.engine.clear_voices()
@@ -308,6 +371,8 @@ class Game:
         if self.loop_section is not None:
             self.start_section_loop(self.loop_section)
             return
+        self._clear_learn_play_mode()
+        self._apply_play_mode()   # formal play reshuffles
         self._reset_run()
         self.note_states = [NoteState(n) for n in self.chart.user_notes]
         self.result = None
@@ -372,6 +437,16 @@ class Game:
     _loop_bounds_musical = _practice_bounds_musical
 
     def start_section_loop(self, section):
+        if self._learn_seed_active:
+            # practice inside the learning page: fixed page seed,
+            # Enter repeat / restart does not reshuffle
+            self._apply_learn_play_mode()
+        elif self.loop_section is section and self.mode == "play":
+            # restart of the same practice pass reuses its seed
+            self._apply_play_mode(self.session_play_mode,
+                                  self.play_seed)
+        else:
+            self._apply_play_mode()
         self.engine.clear_voices()
         self.loop_section = section
         self._reset_run()
@@ -409,6 +484,12 @@ class Game:
         """Fixed-length 3-2-1 before the song starts."""
         if not self.chart:
             return
+        self._clear_learn_play_mode()
+        if self.replay_mode:
+            self._apply_play_mode(self._replay_play_mode,
+                                  self._replay_play_seed)
+        else:
+            self._apply_play_mode()   # formal play reshuffles
         self._reset_run()
         self.note_states = [NoteState(n) for n in self.chart.user_notes]
         self.result = None
@@ -516,6 +597,7 @@ class Game:
             self.counts, self.total_notes, self.max_combo,
             self.scroll, completion)
         self.result = dict(entry, early=early,
+                           play_mode=self.session_play_mode,
                            speed_pct=int(round(self.speed * 100)),
                            total_notes=self.total_notes, rank=None,
                            replay=self.replay_mode)
@@ -546,6 +628,9 @@ class Game:
         self._was_playing = self.engine.playing
         self.engine.pause()
         self.stop_learn_preview()
+        # one fixed Random seed for this page session; applied
+        # now so the edit preview matches practice/bullet time
+        self._fix_learn_play_mode()
         self.mode = "learning"
         self.learn_total_bars = practice.chart_total_bars(self.chart)
         self.learn_plays = practice.recorded_plays(
@@ -570,6 +655,9 @@ class Game:
     def exit_learning(self):
         self.stop_learn_preview()
         self._persist_trim()
+        # page session over: next entry picks a new seed;
+        # restore the mapping from before entry (resumed run)
+        self._clear_learn_play_mode(restore=True)
         self.mode = "play"
         if self._was_playing:
             self.engine.resume()
@@ -942,6 +1030,8 @@ class Game:
             "offset_ms": self.offset_ms,
             "judge_ms": [round(w * 1000) for w, _g
                          in self.judge_windows],
+            "play_mode": self.session_play_mode,
+            "play_seed": self.play_seed,
             "inputs": list(self._replay_inputs),
         }
 
@@ -953,6 +1043,12 @@ class Game:
              for t, lane, down in replay.get("inputs", [])),
             key=lambda e: e[0])
         self.replay_mode = True
+        # old replay JSONs have no play mode: normal mapping
+        self._replay_play_mode = playmode.normalize(
+            replay.get("play_mode"))
+        self._replay_play_seed = replay.get("play_seed")
+        self._apply_play_mode(self._replay_play_mode,
+                              self._replay_play_seed)
         self._replay_playback = [inputs, 0]
         self._say(f"Replay: {replay.get('title', '')}  "
                   f"(Esc: back to menu)")

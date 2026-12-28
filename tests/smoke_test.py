@@ -3217,3 +3217,220 @@ def test_random_focus_and_restore():
 
 
 test_random_focus_and_restore()
+
+
+def test_play_mode():
+    """Play mode Normal/Mirror/Random lane mapping: settings
+    persistence, mirror + seeded random, keysound follows the
+    note, stats stay on original lanes (tt-keyed), replay
+    round-trip with seed, old replay JSON = normal, learning
+    page fixes one seed (preview/practice/bullet time share
+    it, restarts reuse it, re-entry picks a new one), formal
+    play reshuffles every start."""
+    import playmode as _pm
+    demo = os.path.join(os.path.dirname(__file__), "..",
+                        "songs", "demo", "demo.vos")
+    # settings: default normal, junk -> normal, row present
+    with tempfile.TemporaryDirectory() as d:
+        sp = os.path.join(d, "settings.json")
+        st = library.load_settings(sp)
+        assert st["play_mode"] == "normal"
+        # write directly: earlier tests leave save_settings stubbed
+        st["play_mode"] = "bogus"
+        with open(sp, "w") as f:
+            json.dump(st, f)
+        assert library.load_settings(sp)["play_mode"] == "normal"
+        st["play_mode"] = "mirror"
+        with open(sp, "w") as f:
+            json.dump(st, f)
+        assert library.load_settings(sp)["play_mode"] == "mirror"
+        app = App(ClockEngine(), False, settings=st, scores={},
+                  index=library.LibraryIndex(
+                      os.path.join(d, "index.json")))
+        assert ("value", "Play mode", "play_mode") \
+            in app.settings_rows()
+        assert app.game.play_mode == "mirror"
+        _orig = (library.save_settings, library.save_scores)
+        library.save_settings = lambda s, p=None: None
+        library.save_scores = lambda s, p=None: None
+        try:
+            app._adjust_setting("play_mode", 1)
+        finally:
+            library.save_settings, library.save_scores = _orig
+        assert st["play_mode"] == "random"
+        assert app.game.play_mode == "random"
+    # helper: mirror, random seed reproducibility, bijection
+    assert _pm.lane_map("mirror") == ([6, 5, 4, 3, 2, 1, 0], None)
+    m1, s1 = _pm.lane_map("random", 12345)
+    m2, _ = _pm.lane_map("random", 12345)
+    assert m1 == m2 and sorted(m1) == list(range(7))
+    assert _pm.normalize("junk") == "normal"
+    # mirror session: lanes flipped, orig preserved, re-apply
+    # from orig (cached chart reuse does not double-map)
+    g = Game(ClockEngine(), False)
+    g.load(demo)
+    orig = [(n.tt, n.lane) for n in g.chart.user_notes]
+    g.play_mode = "mirror"
+    g.start_countdown(0)
+    assert all(n.lane == 6 - n.orig_lane
+               for n in g.chart.user_notes if 0 <= n.orig_lane <= 6)
+    g.start_countdown(0)
+    assert all(n.lane == 6 - n.orig_lane
+               for n in g.chart.user_notes if 0 <= n.orig_lane <= 6)
+    g.play_mode = "normal"
+    g.start_countdown(0)
+    assert [(n.tt, n.lane) for n in g.chart.user_notes] == orig
+    # keysound follows the note: pressing the mapped lane plays
+    # that note's clip (clips keyed by note identity)
+    g.play_mode = "mirror"
+    g.start_countdown(0)
+    ns = next(s for s in g.note_states
+              if s.state == "pending" and s.note.orig_lane != 3)
+    played = []
+    g.engine.play_voice = lambda buf, vid: played.append(buf)
+    g.engine.seek(ns.note.t / g.speed)
+    g.held.add(ns.note.lane)
+    g.press_lane(ns.note.lane)
+    assert g.counts["PERFECT"] == 1
+    assert played and played[-1] is g._clips[id(ns.note)]
+    # stats recorded by tt (original lane): run events carry
+    # the chart tt regardless of mapping
+    assert g._run_events == [[ns.note.tt, 0]] or \
+        g._run_events[0][0] == ns.note.tt
+    # random formal run -> replay carries mode+seed and the
+    # playback reproduces mapping + counts; inputs are physical
+    g = Game(ClockEngine(), False)
+    g.load(demo)
+    g.play_mode = "random"
+    g.start_countdown(0)
+    seed, mapping = g.play_seed, list(g.lane_map)
+    assert seed is not None and sorted(mapping) == list(range(7))
+    events = []
+    for ns in list(g.note_states):
+        if ns.state == "covered":
+            continue
+        events.append((ns.note.t, ns.note.lane, 1))
+        events.append((ns.note.t + ns.note.dur, ns.note.lane, 0))
+    for t, lane, down in sorted(events):
+        g.engine.seek(max(0.0, t) / g.speed)
+        if down:
+            g.held.add(lane)
+            g.press_lane(lane)
+        else:
+            g.key_up(lane)
+        g.update()
+    g.engine.seek(g.chart.duration / g.speed + 1)
+    g.update()
+    assert g.mode == "results" and g.counts["MISS"] == 0
+    saved = g.last_replay_data
+    assert saved["play_mode"] == "random"
+    assert saved["play_seed"] == seed
+    counts = dict(g.counts)
+    g2 = Game(ClockEngine(), False)
+    g2.load(saved["path"])
+    g2.start_replay_playback(saved)
+    assert g2.lane_map == mapping and g2.play_seed == seed
+    t = 0.0
+    while t < g2.chart.duration + 1.0 and g2.mode == "play":
+        t += 1 / 30
+        g2.engine.seek(t / g2.speed)
+        g2.update()
+    assert g2.counts == counts, (g2.counts, counts)
+    # old replay JSON without play fields = normal mapping
+    old = {k: v for k, v in saved.items()
+           if k not in ("play_mode", "play_seed")}
+    g3 = Game(ClockEngine(), False)
+    g3.load(old["path"])
+    g3.play_mode = "mirror"     # setting must not leak into replay
+    g3.start_replay_playback(old)
+    assert g3.session_play_mode == "normal"
+    assert g3.lane_map == list(range(7))
+    assert all(n.lane == n.orig_lane for n in g3.chart.user_notes
+               if 0 <= n.orig_lane <= 6)
+    # learning page: entry fixes one seed, preview already
+    # mapped, practice repeats/restarts reuse it
+    g = Game(ClockEngine(), False)
+    g.load(demo)
+    g.stats = {}
+    g.play_mode = "mirror"
+    g.enter_learning()
+    assert all(n.lane == 6 - n.orig_lane
+               for n in g.chart.user_notes if 0 <= n.orig_lane <= 6)
+    g.start_trim_loop()
+    assert all(n.lane == 6 - n.orig_lane
+               for n in g.chart.user_notes if 0 <= n.orig_lane <= 6)
+    g.exit_section_loop()
+    g.exit_learning()
+    # leaving restores the pre-entry (identity) mapping
+    assert all(n.lane == n.orig_lane for n in g.chart.user_notes
+               if 0 <= n.orig_lane <= 6)
+    g.play_mode = "random"
+    g.enter_learning()
+    learn_seed, learn_map = g.play_seed, list(g.lane_map)
+    assert learn_seed is not None
+    assert g.learn_play_seed == learn_seed
+    assert all(n.lane == learn_map[n.orig_lane]
+               for n in g.chart.user_notes if 0 <= n.orig_lane <= 6)
+    for _ in range(3):
+        g.start_trim_loop()     # Enter repeat inside the page
+        assert g.play_seed == learn_seed
+        assert g.lane_map == learn_map
+        g.restart()             # restart of the practice pass
+        assert g.play_seed == learn_seed
+        assert g.lane_map == learn_map
+        g.exit_section_loop()
+        assert g.mode == "learning"
+        assert g.lane_map == learn_map   # preview still mapped
+    # bullet time inside the page shares the seed; F2/Enter
+    # restart and re-start from learning reuse it too
+    from bullettime import BulletTime
+    bt = BulletTime(g)
+    bt.start(g.chart, return_to="learning")
+    assert g.play_seed == learn_seed and g.lane_map == learn_map
+    assert all(ns.note.lane == learn_map[ns.note.orig_lane]
+               for _t, members in bt.groups for ns in members)
+    for _ in range(3):
+        bt.restart()
+        assert g.play_seed == learn_seed
+        assert g.lane_map == learn_map
+    bt.exit()
+    g.mode = "learning"         # app handler parks it here
+    bt.start(g.chart, return_to="learning")
+    assert g.play_seed == learn_seed and g.lane_map == learn_map
+    bt.exit()
+    g.mode = "learning"
+    # leaving + re-entering picks a new seed
+    g.exit_learning()
+    seeds = set()
+    for _ in range(5):
+        g.enter_learning()
+        seeds.add(g.play_seed)
+        g.exit_learning()
+    assert len(seeds) > 1
+    # formal play still reshuffles every start
+    seeds = set()
+    for _ in range(5):
+        g.start_countdown(0)
+        seeds.add(g.play_seed)
+    assert len(seeds) > 1
+    # bullet time outside learning: restart reuses its session
+    g = Game(ClockEngine(), False)
+    g.load(demo)
+    g.play_mode = "mirror"
+    bt = BulletTime(g)
+    bt.start(g.chart)
+    assert all(ns.note.lane == 6 - ns.note.orig_lane
+               for _t, members in bt.groups for ns in members)
+    bt.exit()
+    g.play_mode = "random"
+    bt.start(g.chart)
+    seed = g.play_seed
+    for _ in range(3):
+        bt.restart()
+        assert g.play_seed == seed
+        assert sorted(g.lane_map) == list(range(7))
+    bt.exit()
+    print("play mode ok")
+
+
+test_play_mode()

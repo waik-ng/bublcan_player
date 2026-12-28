@@ -93,6 +93,7 @@ play but remain audible in the backing track.
   are configurable. Score is on a 1,000,000 scale
   (PERFECT/GREAT/GOOD = 100/90/80). Early hold release and
   overholding past the tail both judge BAD.
+- Play mode (Settings -> GAMEPLAY): Normal, Mirror (lanes flipped), or Random (lanes reshuffled every formal run; the learning page fixes one shuffle on entry, shared by its preview, practice and bullet time until you leave and re-enter). Keysounds follow the note; scores and learning stats record as usual, and the last-play replay reproduces the same mapping.
 - Fixed 3-second countdown; first-hit/hold render paths, audio
   voices, and GC are prewarmed during it so the first notes don't
   hitch. The static gameplay layer is cached; only notes, effects,

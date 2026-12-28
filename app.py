@@ -193,6 +193,8 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
             library.normalize_sample_cache_mb(
                 s.get("sample_cache_mb", 1024)))
         self.game.ui_sounds = bool(s.get("ui_sounds", True))
+        self.game.play_mode = library.normalize_play_mode(
+            s.get("play_mode"))
 
     def scroll_step(self):
         return float(self.settings.get("scroll_step",

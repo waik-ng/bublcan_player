@@ -12,7 +12,7 @@ a = Analysis(
                    "engine", "game", "ui", "app", "pages",
                    "pages.menu", "pages.select", "pages.detail",
                    "pages.settings", "pages.gameplay",
-                   "pages.learning", "pages.results", "bullettime"],
+                   "pages.learning", "pages.results", "bullettime", "playmode"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["tkinter.test"],
