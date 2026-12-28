@@ -140,8 +140,11 @@ class LearningDraw:
         if not looping:
             regions.append((btn, "learn_preview", None))
             loop_btn = pygame.Rect(panel.centerx - 170, sy + 104,
-                                   340, 46)
+                                   166, 46)
             regions.append((loop_btn, "learn_loop", None))
+            bullet_btn = pygame.Rect(panel.centerx + 4, sy + 104,
+                                     166, 46)
+            regions.append((bullet_btn, "learn_bullet", None))
 
         # static body, cached; key covers everything it draws
         k = surf.k if isinstance(surf, ScaledSurf) \
@@ -352,20 +355,32 @@ class LearningDraw:
                  f"acc {acc}")
         self._text(surf, stats, panel.centerx, sy + 78, 17, TEXT,
                    align="center", max_w=panel.w - 32)
-        # practice button
-        loop_btn = pygame.Rect(panel.centerx - 170, sy + 104, 340, 46)
-        pygame.draw.rect(surf, (10, 160, 150), loop_btn,
-                         border_radius=23)
+        # practice + bullet-time buttons (trim segment)
         if looping:
+            loop_btn = pygame.Rect(panel.centerx - 170, sy + 104,
+                                   340, 46)
+            pygame.draw.rect(surf, (10, 160, 150), loop_btn,
+                             border_radius=23)
             self._text(surf, "Practicing…  Esc to edit trim",
                        loop_btn.centerx, loop_btn.y + 9, 22,
                        (255, 255, 255), True, align="center")
         else:
+            loop_btn = pygame.Rect(panel.centerx - 170, sy + 104,
+                                   166, 46)
+            pygame.draw.rect(surf, (10, 160, 150), loop_btn,
+                             border_radius=23)
             self._icon_text(surf, "play", "Practice",
                             loop_btn.centerx, loop_btn.y + 9, 22,
                             (255, 255, 255), True)
+            bullet_btn = pygame.Rect(panel.centerx + 4, sy + 104,
+                                     166, 46)
+            pygame.draw.rect(surf, (96, 84, 196), bullet_btn,
+                             border_radius=23)
+            self._text(surf, "Bullet time", bullet_btn.centerx,
+                       bullet_btn.y + 9, 22, (255, 255, 255), True,
+                       align="center")
         self._text(surf, "Esc back to learning · F3/F4 scroll" if looping
-                   else "Drag anchors/playhead · Space preview · "
-                        "Enter start · Esc back",
+                   else "Space preview · Enter practice · "
+                        "Shift+Enter bullet · Esc back",
                    panel.centerx, panel.bottom - 24, 14, DIM,
                    align="center", max_w=panel.w - 24)

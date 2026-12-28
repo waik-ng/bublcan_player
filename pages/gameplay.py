@@ -1201,6 +1201,10 @@ class GameplayKeys:
                 game.learn_anchor = 1
             elif key == pygame.K_SPACE:
                 game.toggle_learn_preview()
+            elif key == pygame.K_RETURN and \
+                    mod & pygame.KMOD_SHIFT:
+                # bullet time over the trim segment (silent)
+                self.start_bullettime_trim()
             elif key == pygame.K_RETURN:
                 game.start_trim_loop()
             elif key == pygame.K_ESCAPE:

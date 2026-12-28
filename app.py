@@ -23,14 +23,17 @@ from pages.settings import SettingsDraw, SettingsKeys
 from pages.gameplay import GameplayDraw, GameplayKeys
 from pages.learning import LearningDraw
 from pages.results import ResultsDraw
+from bullettime import BulletTime, BulletTimeDraw, BulletTimeKeys
 
 
 class Renderer(RendererBase, MenuDraw, SelectDraw, DetailDraw,
-               SettingsDraw, GameplayDraw, LearningDraw, ResultsDraw):
+               SettingsDraw, GameplayDraw, LearningDraw, ResultsDraw,
+               BulletTimeDraw):
     """Full renderer: shared base + per-page draw mixins."""
 
 
-class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
+class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys,
+          BulletTimeKeys):
     """Screen state machine: menu / select / detail / settings / game.
 
     Gameplay itself stays in Game; App owns library browsing,
@@ -52,6 +55,7 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
         self.game.suppress_results_overlay = True
         self.game.on_finish = self._record_finish
         self.game.on_scroll_change = self._scroll_writeback
+        self.bullettime = BulletTime(self.game)
         self.screen = "menu"
         self.demo_phase = None      # --demo script phase
         self.demo_sandbox = False   # demo writes nothing to disk
@@ -480,7 +484,10 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
                     self.open_detail(self.selected)
         self._maybe_preview()
         if self.screen == "game":
-            self.game.update()
+            if self.game.mode == "bullettime":
+                self.bullettime.update()
+            else:
+                self.game.update()
 
     def handle_wheel(self, y, pos=None):
         """Mouse wheel (y>0 = wheel up): select lists, settings."""
@@ -597,6 +604,8 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
         if self.screen == "loading":
             return self._key_loading(key)
         if self.screen == "game":
+            if self.game.mode == "bullettime":
+                return self._key_bullettime(event)
             return self._key_game(event)
         return True
 
@@ -695,6 +704,8 @@ class App(MenuKeys, SelectKeys, DetailKeys, SettingsKeys, GameplayKeys):
                 if hasattr(self, "_learn_click_x") else (0, 0))
         elif action == "learn_loop":
             self.game.start_trim_loop()
+        elif action == "learn_bullet":
+            self.start_bullettime_trim()
         elif action == "learn_preview":
             self.game.toggle_learn_preview()
         return True
@@ -904,7 +915,7 @@ def main(argv=None):
                 elif isinstance(result, tuple) and result[0] == "lane":
                     renderer.press_flash(result[1])
         _hide_mouse = app.screen == "game" and (
-            app.game.mode in ("play", "countdown", "ready")
+            app.game.mode in ("play", "countdown", "ready", "bullettime")
             or (app.game.mode == "learning" and (
                 app.game.learn_previewing
                 or app.game.loop_section is not None)))

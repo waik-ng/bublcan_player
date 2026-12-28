@@ -2941,3 +2941,185 @@ def test_per_song_memory_retention():
 
 
 test_per_song_memory_retention()
+
+
+def test_bullettime():
+    # bullet-time practice: normal speed to the GREAT window,
+    # then exponential creep that never crosses the line;
+    # position judgment; trim-segment entry from learning
+    from bullettime import BulletTime, MIN_DIST
+    import practice as _practice
+    from voschart import Chart, Note, TempoMap
+
+    def mk(tt, lane, dur_tt=0, long=False):
+        n = Note(tt=tt, dur_tt=dur_tt, pitch=60, channel=0,
+                 program=0, vol=100, lane=lane, is_user=True,
+                 is_long=long)
+        n.t, n.dur = tt / 768 * 0.5, dur_tt / 768 * 0.5
+        return n
+
+    def advance(bt, secs=5.0):
+        for _ in range(int(secs * 120)):
+            bt.update(1 / 120)
+
+    def near(bt, t):
+        # asymptotic approach: just short of the stop point
+        return t - 0.01 < bt.pos < t
+
+    notes = [mk(1536, 0), mk(3072, 1, 3072, True),
+             mk(7680, 2), mk(7680, 3),
+             mk(9216, 4, 1536, True), mk(9984, 5)]
+    chart = Chart(title="synth", artist="", level=1, source_type=2,
+                  notes=notes,
+                  tempo_map=TempoMap.from_events([(0, 500000)]),
+                  duration=8.0)
+    g = Game(ClockEngine(), False)
+    bt = BulletTime(g)
+    bt.start(chart)
+    # normal speed before GREAT: 0.5s in, pos is 0.5 (no easing)
+    advance(bt, 0.5)
+    assert abs(bt.pos - 0.5) < 1e-9
+    # long wait: creeps to just short of the line, never crosses
+    advance(bt, 30)
+    assert bt._waiting_for_press() and near(bt, 1.0)
+    assert 1.0 - bt.pos >= MIN_DIST - 1e-12
+    p = bt.pos
+    bt.press_lane(3)                    # wrong: no advance
+    assert bt.wrong == 1 and bt.pos == p and g.combo == 0
+    g.held.add(0); bt.press_lane(0)     # correct in GREAT clears
+    g.held.discard(0); bt.update(1 / 120)
+    advance(bt)
+    assert near(bt, 2.0) and bt._waiting_for_press()
+    g.held.add(1); bt.press_lane(1)     # hold head
+    advance(bt, 0.3)
+    p = bt.pos
+    assert 2.0 < p < 4.0
+    g.held.discard(1)                  # early release freezes
+    advance(bt, 2)
+    assert abs(bt.pos - p) < 1e-9
+    g.held.add(1); bt.press_lane(1)     # re-press resumes
+    advance(bt, 10)
+    assert near(bt, 4.0) and bt._waiting_for_release()
+    advance(bt, 10)
+    assert bt.pos < 4.0                 # holding: creep, no clear
+    g.held.discard(1); bt.update(1 / 120)
+    assert bt.cleared == 3              # tap + head + tail
+    advance(bt)
+    assert near(bt, 5.0)
+    g.held.add(2); bt.press_lane(2)     # chord partial: waits
+    advance(bt, 1)
+    assert bt.pos < 5.0 and bt._waiting_for_press()
+    g.held.add(3); bt.press_lane(3)
+    g.held.discard(2); g.held.discard(3); bt.update(1 / 120)
+    advance(bt)
+    assert near(bt, 6.0)
+    g.held.add(4); bt.press_lane(4)     # hold, tap inside its span
+    advance(bt)
+    assert near(bt, 6.5) and bt._waiting_for_press()
+    g.held.add(5); bt.press_lane(5)
+    g.held.discard(5); bt.update(1 / 120)
+    advance(bt)
+    assert near(bt, 7.0) and bt._waiting_for_release()
+    g.held.discard(4); bt.update(1 / 120)
+    assert bt.finished and bt.cleared == bt.total == 8
+    bt.exit()
+    assert g._judge_pos is None
+    # trim segment: only groups inside [t0, t1), hold tail
+    # clipped at t1, 1-bar lead-in, return_to learning
+    g = Game(ClockEngine(), False)
+    bt = BulletTime(g)
+    section = _practice.Section(idx=-1, tt0=3072, tt1=6144,
+                                t0=2.0, t1=4.0, user_count=1)
+    bt.start(chart, section=section, return_to="learning")
+    assert bt.total == 2 and len(bt.groups) == 1
+    assert bt.pos == 0.0                # lead-in from bar 0
+    advance(bt)
+    assert near(bt, 2.0)
+    g.held.add(1); bt.press_lane(1)
+    advance(bt, 10)
+    assert near(bt, 4.0) and bt._waiting_for_release()
+    g.held.discard(1); bt.update(1 / 120)
+    assert bt.finished and bt.cleared == 2
+    assert bt.return_to == "learning"
+    bt.exit()
+    assert g.loop_section is None
+    # demo chart: full auto-clear reaches completion
+    g = Game(ClockEngine(), False)
+    bt = BulletTime(g)
+    bt.start(load_chart(os.path.join(
+        os.path.dirname(__file__), "..", "songs", "demo",
+        "demo.vos")), scroll=1.5)
+    steps = 0
+    while not bt.finished and steps < 200000:
+        steps += 1
+        if bt._waiting_for_press():
+            for ns in list(bt.remaining):
+                g.held.add(ns.note.lane)
+                bt.press_lane(ns.note.lane)
+        elif bt._waiting_for_release():
+            for ns in list(bt.active_holds):
+                g.held.discard(ns.note.lane)
+            bt.update(1 / 120)
+        else:
+            hold_lanes = {ns.note.lane for ns in bt.active_holds}
+            for lane in list(g.held):
+                if lane not in hold_lanes:
+                    g.held.discard(lane)
+            g.held.update(hold_lanes)
+            # buffered presses for the next group speed this up
+            bt.update(1 / 120)
+    assert bt.finished and bt.cleared == bt.total
+    # App entry: learning Shift+Enter = bullet time over trim,
+    # plain Enter = practice, Esc back to learning edit; detail
+    # Shift+F7 is just learning (no full-song bullet time)
+    with tempfile.TemporaryDirectory() as d:
+        settings = library.load_settings(
+            os.path.join(d, "settings.json"))
+        app = App(ClockEngine(), False, settings=settings,
+                  scores={}, index=library.LibraryIndex(
+                      os.path.join(d, "index.json")))
+        demo = os.path.join(os.path.dirname(__file__), "..",
+                            "songs", "demo", "demo.vos")
+        app.game.load(demo)
+        app.game.stats = {}
+        app.game.enter_learning()
+        app.screen = "game"
+        app.handle_key(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_RETURN, mod=0,
+            unicode="\r"))
+        assert app.game.mode == "play" and \
+            app.game.loop_section is not None   # practice
+        app.handle_key(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
+            unicode=""))
+        app.handle_key_up(pygame.event.Event(
+            pygame.KEYUP, key=pygame.K_ESCAPE))
+        assert app.game.mode == "learning"
+        app.handle_key(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_RETURN,
+            mod=pygame.KMOD_SHIFT, unicode="\r"))
+        assert app.game.mode == "bullettime"
+        assert app.bullettime.return_to == "learning"
+        assert app.bullettime.total > 0
+        app.handle_key(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0,
+            unicode=""))
+        app.handle_key_up(pygame.event.Event(
+            pygame.KEYUP, key=pygame.K_ESCAPE))
+        assert app.game.mode == "learning"
+        assert app.screen == "game"
+        # detail Shift+F7: learning only, never bullet time
+        app.screen = "detail"
+        app.detail = {"path": demo, "title": "demo"}
+        calls = []
+        app.start_play = lambda learning=False: \
+            calls.append(learning) or True
+        app.handle_key(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_F7,
+            mod=pygame.KMOD_SHIFT, unicode=""))
+        assert calls == [True] and app.game.mode != "bullettime"
+        assert not hasattr(app, "start_bullettime")
+    print("bullettime ok")
+
+
+test_bullettime()

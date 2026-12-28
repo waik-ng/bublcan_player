@@ -1738,7 +1738,7 @@ class RendererBase:
         self.bg_animation = bool(app.settings.get("bg_animation", True))
         # background motion: full in menus, subtle during play
         if app.screen == "game" and app.game.mode in (
-                "play", "practice", "countdown"):
+                "play", "practice", "countdown", "bullettime"):
             self._bg_motion = 0.12
         elif app.screen == "game":
             self._bg_motion = 0.35
@@ -1748,6 +1748,9 @@ class RendererBase:
             app.settings.get("bubble_size_pct", 100))
         app.click_regions = []
         if app.screen == "game":
+            if app.game.mode == "bullettime":
+                self._draw_bullettime(surf, app, fps, refresh_hz)
+                return
             self.draw(surf, app.game, fps, refresh_hz, app)
             if app.game.mode == "countdown" and not getattr(
                     self, "_static_build", False):
