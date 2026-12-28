@@ -19,7 +19,11 @@ native resolution at any size or aspect ratio (including 4K and
 portrait); the background fills the whole window while the UI keeps
 its proportions, redrawn scaled with antialiased text.
 
+## Demos
+
 https://github.com/user-attachments/assets/c1f799d4-04da-4504-9405-174aff1b3baa
+
+https://github.com/user-attachments/assets/01466913-9050-480b-aba7-8d3bf7265d1b
 
 ## Screenshots
 
