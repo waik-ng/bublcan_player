@@ -110,6 +110,12 @@ play but remain audible in the backing track.
 - Dual-anchor trim slider aligned to the chart; drag to scrub a
   preview, then practice the trimmed section in a single pass —
   Enter repeats. Trim persists per song.
+- **Bullet time** (Shift+Enter or the Bullet time button): silent,
+  finger-sequence-only practice of the trimmed section. Notes scroll
+  normally until the GREAT window, then time dilates as they approach
+  the judgment line — press the right lanes to clear each group, a
+  wrong press does not advance. Holds pause when released early and
+  resume when re-pressed. No scores are recorded.
 
 ## Settings
 
